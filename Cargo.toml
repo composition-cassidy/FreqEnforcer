@@ -1,0 +1,31 @@
+[package]
+name = "freqenforcer"
+version = "3.0.0"
+edition = "2024"
+description = "Note-based pitch and timing editor for vocals"
+license = "GPL-2.0-or-later"   # it links Rubber Band, which is GPL
+
+[dependencies]
+cpal = "0.18"
+eframe = { version = "0.38", features = ["persistence"] }
+hound = "3.5"
+rayon = "1.12"
+realfft = "3.5"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.6", features = ["aac", "aiff", "alac", "isomp4", "mp3"] }
+
+[build-dependencies]
+cc = "1"
+embed-resource = "3"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
+
+# the DSP is unusably slow unoptimised
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
