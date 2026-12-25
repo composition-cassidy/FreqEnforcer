@@ -1,7 +1,7 @@
 //! The note editor: drawing, hit tests and what each tool does to the notes.
 use crate::app::{App, Tool, set_ceiling};
 use crate::dsp::world::FRAME;
-use crate::song::{Note, Song, TimeMap, Vibrato, note_name};
+use crate::song::{Bgm, Note, Song, TimeMap, Vibrato, note_name};
 use crate::source::{PEAK_BLOCK, midi};
 use crate::theme::{Tokens, bold, mix};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -9,6 +9,9 @@ use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Mesh, PointerButto
 const KEYS: f32 = 60.0;
 const RULER: f32 = 22.0;
 const OVERVIEW: f32 = 36.0;
+/// Height of the backing track, and of the strip that offers to add one.
+const LANE: f32 = 44.0;
+const NO_LANE: f32 = 22.0;
 /// How close the pointer must be to an edge, seam or handle.
 const GRAB: f32 = 7.0;
 /// For areas that work by pointer only. Tab skips them: the shortcuts and the panel do the same by keyboard.
@@ -35,6 +38,13 @@ impl Default for View {
     fn default() -> Self {
         View { x0: 0.0, top: 72.0, sx: 120.0, sy: 20.0, fit: true }
     }
+}
+
+/// A drag on the backing track: where it began, the track as it was then, and which edge is held (-1, 1 or 0).
+pub struct BgmDrag {
+    from: f32,
+    was: Bgm,
+    edge: i8,
 }
 
 pub struct Drag {
@@ -90,8 +100,10 @@ impl App {
         let overview = Rect::from_min_size(full.min, vec2(full.width(), OVERVIEW));
         rest.min.y += OVERVIEW;
         let ruler = Rect::from_min_max(rest.min + vec2(KEYS, 0.0), pos2(rest.right(), rest.top() + RULER));
-        let canvas = Rect::from_min_max(rest.min + vec2(KEYS, RULER), rest.max);
-        let keys = Rect::from_min_max(rest.min + vec2(0.0, RULER), pos2(rest.left() + KEYS, rest.bottom()));
+        let lane = if self.song.bgm.is_some() { LANE } else { NO_LANE };
+        let lane = Rect::from_min_max(rest.min + vec2(KEYS, RULER), pos2(rest.right(), rest.top() + RULER + lane));
+        let canvas = Rect::from_min_max(pos2(lane.left(), lane.bottom()), rest.max);
+        let keys = Rect::from_min_max(pos2(rest.left(), lane.bottom()), pos2(rest.left() + KEYS, rest.bottom()));
         if canvas.width() < 50.0 || canvas.height() < 50.0 {
             return;
         }
@@ -105,6 +117,7 @@ impl App {
         self.keyboard(ui, s, keys);
         self.quick_controls(ui, s);
         self.overview(ui, overview, s);
+        self.bgm_lane(ui, s, lane);
 
         let r = ui.interact(ruler, ui.scope_id().with("ruler"), POINT);
         if r.hovered() {
@@ -115,8 +128,168 @@ impl App {
         }
     }
 
+    /// The backing track on the same time line as the notes: drag it to place it, its edges to trim it.
+    fn bgm_lane(&mut self, ui: &mut Ui, s: Space, lane: Rect) {
+        let t = self.theme();
+        let head = Rect::from_min_max(pos2(lane.left() - KEYS, lane.top()), lane.left_bottom());
+        ui.painter().rect_filled(head.union(lane), 0.0, t.bg1);
+        ui.painter().hline(head.left()..=lane.right(), lane.bottom() - 0.5, Stroke::new(1.0, t.line));
+        ui.painter().text(head.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, "BGM", bold(11.0), t.fg2);
+        let Some(bgm) = self.song.bgm.clone() else {
+            self.bgm_drag = None;
+            let r = ui.interact(lane, ui.scope_id().with("add bgm"), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add a backing track"));
+            if r.hovered() || r.has_focus() {
+                ui.painter().rect_filled(lane, 0.0, t.bg3);
+                self.hint = "Put your backing track under the vocal, to line it up and export them together.".into();
+            }
+            let text = if self.loading_bgm() { "Reading the backing track\u{2026}" } else { "+  Add a backing track (BGM)" };
+            ui.painter().text(lane.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.0), t.fg2);
+            if r.clicked() {
+                self.ask_bgm();
+            }
+            return;
+        };
+        let mut new = bgm.clone();
+
+        let level = Rect::from_min_max(pos2(head.left() + 4.0, head.top() + 20.0), pos2(head.right() - 4.0, head.bottom() - 4.0));
+        let format = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{v:.0}\u{2009}dB").replace('-', "\u{2212}");
+        let parse = |s: &str| s.trim().trim_end_matches("dB").trim().replace('\u{2212}', "-").parse::<f64>().ok();
+        let d = egui::DragValue::new(&mut new.gain_db).update_while_editing(false).range(-40.0..=12.0).speed(0.2);
+        let r = ui.put(level, d.custom_formatter(format).custom_parser(parse));
+        ui.ctx().accesskit_node_builder(r.id, |node| node.set_label("Backing track level"));
+        if r.hovered() {
+            self.hint = "Volume of the backing track. Drag, or click and type.".into();
+        }
+
+        let backing = self.backing.as_ref().filter(|b| b.0 == bgm.path).map(|b| b.1.clone());
+        let clip = Rect::from_x_y_ranges(s.x(bgm.start + bgm.trim.0)..=s.x(bgm.end()), lane.top() + 3.0..=lane.bottom() - 4.0);
+        let p = ui.painter_at(lane);
+        p.rect_filled(clip, 3.0, t.bg2);
+        if let Some(b) = &backing {
+            let color = if bgm.mute { t.fg_off } else { mix(t.bg2, t.wave, 0.8) };
+            let gain = 10f32.powf(bgm.gain_db as f32 / 20.0);
+            let per_s = b.sr as f64 / PEAK_BLOCK as f64;
+            let block = |x: f32| (((s.t(x) - bgm.start) * per_s).max(0.0) as usize).min(b.peaks.len() - 1);
+            let mut mesh = Mesh::default();
+            let mut x = clip.left().max(lane.left());
+            while x < clip.right().min(lane.right()) {
+                let (i, j) = (block(x), block(x + 1.0));
+                let top = b.peaks[i..=j.max(i)].iter().fold(0f32, |m, v| m.max(*v));
+                let h = ((top * gain).min(1.0) * 0.5 * clip.height()).max(0.5);
+                mesh.add_colored_rect(Rect::from_min_max(pos2(x, clip.center().y - h), pos2(x + 1.0, clip.center().y + h)), color);
+                x += 1.0;
+            }
+            p.add(Shape::mesh(mesh));
+        }
+        p.rect_stroke(clip, 3.0, Stroke::new(1.0, t.line_ctl), StrokeKind::Inside);
+        // bars and beats over the waveform, to line up by eye
+        let (beat, bar) = (self.song.beat(), self.song.beats_per_bar as f64);
+        let step = if beat * s.sx >= 8.0 { 1.0 } else { bar };
+        if step * beat * s.sx >= 8.0 {
+            let first = ((s.x0 - self.song.grid_start) / beat / step).floor() as i64;
+            let beats = (first..).map(|i| i as f64 * step);
+            for (b, x) in beats.map(|b| (b, s.x(self.song.grid_start + b * beat))).take_while(|v| v.1 <= lane.right()) {
+                let on_bar = (b / bar - (b / bar).round()).abs() < 1e-6;
+                p.vline(p.round_to_pixel_center(x), lane.y_range(), Stroke::new(1.0, t.fg1.gamma_multiply(if on_bar { 0.55 } else { 0.25 })));
+            }
+        }
+        let file = bgm.path.file_name().unwrap_or_default().to_string_lossy();
+        let state = match (&backing, bgm.mute) {
+            (None, _) if self.loading_bgm() => "Reading ",
+            (None, _) => "Missing: ",
+            (_, true) => "Muted: ",
+            _ => "",
+        };
+        let name = p.layout_no_wrap(format!("{state}{file}"), FontId::proportional(11.0), t.fg1);
+        let at = pos2(clip.left().max(lane.left()) + 6.0, clip.top() + 2.0);
+        p.rect_filled(Rect::from_min_size(at, name.size()).expand2(vec2(3.0, 0.0)), 2.0, t.bg2);
+        p.galley(at, name, t.fg1);
+        p.vline(s.x(self.playhead()), lane.y_range(), Stroke::new(1.0, t.fg1));
+
+        let r = ui.interact(clip.intersect(lane), ui.scope_id().with("bgm"), POINT);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, "Backing track"));
+        let edge = |x: f32| match x {
+            x if x < clip.left() + GRAB => -1,
+            x if x > clip.right() - GRAB => 1,
+            _ => 0,
+        };
+        if let Some(p) = r.hover_pos() {
+            ui.ctx().set_cursor_icon(if edge(p.x) == 0 { CursorIcon::Grab } else { CursorIcon::ResizeHorizontal });
+            self.hint = "Drag to move the backing track, its beat snaps to the grid; an edge trims it. Alt or Shift moves freely. Right-click for more.".into();
+        }
+        if r.drag_started_by(PointerButton::Primary)
+            && let Some(from) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.bgm_drag = Some(BgmDrag { from: from.x, was: bgm.clone(), edge: edge(from.x) });
+        }
+        if let (Some(d), Some(p)) = (&self.bgm_drag, r.interact_pointer_pos()) {
+            let mods = ui.input(|i| i.modifiers);
+            let snap = self.snap_time && !mods.alt && !mods.shift;
+            let fine = if mods.shift { 0.1 } else { 1.0 };
+            let dt = (p.x - d.from) as f64 / s.sx * fine;
+            let length = backing.as_ref().map_or(d.was.trim.1, |b| b.duration());
+            new = d.was.clone();
+            match d.edge {
+                -1 => new.trim.0 = (d.was.trim.0 + dt).min(d.was.trim.1 - 0.1).max(0.0),
+                1 => new.trim.1 = (d.was.trim.1 + dt).clamp(d.was.trim.0 + 0.1, length.max(d.was.trim.0 + 0.1)),
+                // a second of it always stays where it can be reached
+                _ => new.start = (d.was.start + dt).clamp(1.0 - d.was.trim.1, 3000.0),
+            }
+            if snap {
+                match d.edge {
+                    -1 => new.trim.0 = (self.song.snap_time(new.start + new.trim.0) - new.start).min(d.was.trim.1 - 0.1).max(0.0),
+                    1 => new.trim.1 = (self.song.snap_time(new.start + new.trim.1) - new.start).min(length).max(d.was.trim.0 + 0.1),
+                    _ => {
+                        // its first beat, or else its start, goes on a whole beat
+                        let anchor = backing.as_ref().and_then(|b| b.tempo).map_or(new.trim.0, |t| t.1);
+                        let from = new.start + anchor - self.song.grid_start;
+                        new.start += (from / beat).round() * beat - from;
+                    }
+                }
+            }
+        }
+        if !r.dragged() {
+            self.bgm_drag = None;
+        }
+        let mut remove = false;
+        r.context_menu(|ui| {
+            if ui.button(if new.mute { "Unmute" } else { "Mute" }).clicked() {
+                new.mute = !new.mute;
+                ui.close();
+            }
+            if ui.button("Fit the grid to this track").clicked() {
+                self.fit_grid();
+                ui.close();
+            }
+            if ui.button("Start at the playhead").clicked() {
+                new.start = self.cursor - new.trim.0;
+                ui.close();
+            }
+            if ui.button("Undo the trim").clicked() {
+                new.trim = (0.0, backing.as_ref().map_or(new.trim.1, |b| b.duration()));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Replace\u{2026}").clicked() {
+                self.ask_bgm();
+                ui.close();
+            }
+            if ui.button("Remove").clicked() {
+                remove = true;
+                ui.close();
+            }
+        });
+        if new != bgm {
+            self.song.bgm = Some(new);
+        }
+        if remove {
+            self.song.bgm = None;
+        }
+    }
+
     fn navigate(&mut self, ui: &Ui, canvas: Rect) {
-        let end = self.map.end();
+        let end = self.end();
         if std::mem::take(&mut self.view.fit) {
             let notes: Vec<&Note> = match self.sel.len() {
                 0 => self.song.notes.iter().collect(),
@@ -159,7 +332,8 @@ impl App {
             (scroll, zoom, i.modifiers, i.pointer.hover_pos(), pan)
         });
         let v = &mut self.view;
-        if let Some(p) = at.filter(|p| canvas.contains(*p) && ui.ui_contains_pointer()) {
+        // the wheel works over the backing track and the ruler too
+        if let Some(p) = at.filter(|p| canvas.with_min_y(canvas.top() - LANE).contains(*p) && ui.ui_contains_pointer()) {
             let (px, py) = ((p.x - canvas.left()) as f64, (p.y - canvas.top()) as f64);
             let (t, m) = (v.x0 + px / v.sx, v.top - py / v.sy);
             if zoom != 1.0 {
@@ -288,14 +462,29 @@ impl App {
         let sel = self.sel.clone();
         let Some(&first) = sel.first() else {
             ui.label("Right-click a note to edit it.");
+            if self.can_paste() && ui.button("Paste at the playhead").clicked() {
+                self.paste();
+                ui.close();
+            }
             return;
         };
+        let (ctx, can_paste) = (ui.ctx().clone(), self.can_paste());
         let mut item = |ui: &mut Ui, name: &str, f: &mut dyn FnMut(&mut App)| {
             if ui.button(name).clicked() {
                 f(self);
                 ui.close();
             }
         };
+        item(ui, "Cut", &mut |a| {
+            a.copy(&ctx);
+            a.delete();
+        });
+        item(ui, "Copy", &mut |a| a.copy(&ctx));
+        if can_paste {
+            item(ui, "Paste at the playhead", &mut |a| a.paste());
+        }
+        item(ui, "Delete", &mut |a| a.delete());
+        ui.separator();
         item(ui, "Snap to the key", &mut |a| a.song.correct_pitch(&sel, 1.0));
         item(ui, "Flatten the pitch", &mut |a| sel.iter().for_each(|&i| (a.song.notes[i].modulation, a.song.notes[i].drift) = (0.0, 0.0)));
         item(ui, "Mute or unmute", &mut |a| {
@@ -384,7 +573,11 @@ impl App {
             let right = d.grab == Grab::Right(i);
             let edge = if right { start.out.1 } else { start.out.0 };
             let dt = if snap_time { self.song.snap_time(edge + dt) - edge } else { dt };
-            self.song.move_edge(i, right, dt);
+            if self.tool == Tool::Time {
+                self.song.move_edge(i, right, dt);
+            } else {
+                self.song.trim(self.recorded(), i, right, edge + dt);
+            }
             return;
         }
         let sideways = match self.tool {
@@ -393,9 +586,9 @@ impl App {
         };
         match self.tool {
             Tool::Main | Tool::Time if sideways => {
-                let onset = self.time_map(&d.song).out(start.onset); // the vowel lands on the grid, not the consonant
-                let dt = if snap_time { self.song.snap_time(onset + dt) - onset } else { dt };
-                self.song.move_time(&d.sel, dt);
+                // the start of the note goes on the grid: it is the edge one sees
+                let dt = if snap_time { self.song.snap_time(start.out.0 + dt) - start.out.0 } else { dt };
+                self.move_notes(&d.sel, dt);
             }
             Tool::Main | Tool::Pitch => {
                 let want = start.pitch - dy / s.sy;
@@ -859,7 +1052,7 @@ impl App {
         if r.hovered() {
             self.hint = "The whole recording, with edited notes in blue. Drag to scroll. Ctrl+wheel zooms time, Alt+wheel zooms pitch, Z fits the selection.".into();
         }
-        let (end, width) = (self.map.end(), rect.width() as f64);
+        let (end, width) = (self.end(), rect.width() as f64);
         if let Some(p) = r.interact_pointer_pos() {
             let seen = s.rect.width() as f64 / s.sx;
             self.view.x0 = ((p.x - rect.left()) as f64 / width * end - seen / 2.0).max(0.0);
@@ -874,7 +1067,8 @@ impl App {
             let at = |x: usize| ((self.map.src(x as f64 / width * end) * per_s) as usize).min(src.peaks.len() - 1);
             let (i, j) = (at(x), at(x + 1));
             let top = src.peaks[i..=j.max(i)].iter().fold(0f32, |m, v| m.max(v.1.max(-v.0))) / loudest;
-            let h = (top * 0.5 * (rect.height() - 6.0)).max(0.5);
+            let over = x as f64 / width * end > self.map.end(); // only the backing track goes on there
+            let h = if over { 0.0 } else { (top * 0.5 * (rect.height() - 6.0)).max(0.5) };
             let x = rect.left() + x as f32;
             mesh.add_colored_rect(Rect::from_min_max(pos2(x, rect.center().y - h), pos2(x + 1.0, rect.center().y + h)), mix(t.bg1, t.line_ctl, 0.55));
         }

@@ -1,11 +1,12 @@
 //! The window: files, transport, undo, the background worker and the panels around the note editor.
-use crate::audio::Player;
+use crate::audio::{Backing, Player, mix};
 use crate::dsp::effects::{HARMONICS, Levels};
 use crate::dsp::world::FRAME;
-use crate::editor::{Drag, View};
+use crate::editor::{BgmDrag, Drag, View};
 use crate::render::{Rendered, Renderer};
-use crate::song::{Contour, NAMES, Note, PitchEngine, SCALES, Song, StretchEngine, TimeMap, note_name, parse_note};
+use crate::song::{Bgm, Contour, NAMES, Note, PitchEngine, SCALES, Song, StretchEngine, TimeMap, note_name, parse_note};
 use crate::source::Source;
+use crate::tape::Clip;
 use crate::art::Glyph;
 use crate::theme::{Theme, Tokens, bold};
 use eframe::egui::{self, Align, Color32, DragValue, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Ui, vec2};
@@ -38,7 +39,7 @@ pub enum Tool {
 /// Everyday tools come first; the rest do one thing each.
 #[rustfmt::skip]
 pub const TOOLS: [(&str, Tool, &str, Key, &str); 14] = [
-    ("", Tool::Main, "Main", Key::V, "Drag up or down for pitch, sideways for time, an edge for length. Double-click snaps to the key. Alt ignores the grid, Shift is fine."),
+    ("", Tool::Main, "Main", Key::V, "Drag up or down for pitch, sideways for time, an edge to trim or bring back audio. Double-click snaps to the key. Alt ignores the grid."),
     ("", Tool::Vibrato, "Vibrato", Key::B, "Drag across part of a note to add vibrato there; up or down sets the depth. Double-click removes it."),
     ("", Tool::Cut, "Cut", Key::C, "Click to cut a note in two. Double-click a seam to join the two notes again."),
     ("Pitch", Tool::Pitch, "Centre", Key::P, "Drag up or down to move the pitch, without moving time. Alt ignores the key, Shift is fine. Double-click snaps to the key."),
@@ -49,7 +50,7 @@ pub const TOOLS: [(&str, Tool, &str, Key, &str); 14] = [
     ("", Tool::Level, "Level", Key::A, "Drag up or down to change the volume. Double-click mutes or unmutes."),
     ("", Tool::Fade, "Fade", Key::E, "Drag the left half of a note for a fade in, the right half for a fade out. Double-click removes both."),
     ("", Tool::Sibilants, "Sibilants", Key::S, "Drag up or down to change the volume of s, sh and t sounds only. Double-click resets."),
-    ("Time", Tool::Time, "Move", Key::Y, "Drag a note sideways to move it, an edge to stretch it. Joined notes follow. Alt ignores the grid."),
+    ("Time", Tool::Time, "Move", Key::Y, "Drag a note sideways to move it, an edge to stretch it slower or faster. Joined notes follow. Alt ignores the grid."),
     ("", Tool::Handle, "Handles", Key::H, "Drag inside a note to pull that moment earlier or later without moving the note. Double-click removes a handle."),
     ("", Tool::Attack, "Attack", Key::K, "Drag up for a faster attack, down for a slower one. Double-click resets."),
 ];
@@ -68,14 +69,16 @@ const START: [(&str, &str); 3] = [
     ("Fix by hand", "Drag a note, or select it and click a key on the keyboard to force it there."),
 ];
 
-const SHORTCUTS: [(&str, &str); 18] = [
+const SHORTCUTS: [(&str, &str); 20] = [
     ("Space", "Play or stop"),
     ("L", "Loop the selection"),
     ("O", "Hear the original"),
     ("Home", "Back to the start"),
     ("Arrows", "Move notes; Shift is fine"),
     (", and .", "Previous and next note"),
-    ("X or Delete", "Mute or unmute"),
+    ("X", "Mute or unmute"),
+    ("Delete", "Delete the notes"),
+    ("Ctrl+X, C, V", "Cut, copy, paste at playhead"),
     ("Z", "Zoom to the selection"),
     ("Ctrl+wheel", "Zoom time"),
     ("Alt+wheel", "Zoom pitch"),
@@ -127,7 +130,8 @@ struct Project {
 enum Job {
     /// A recording, or a project that points to one.
     Open(PathBuf),
-    Render(Arc<Source>, Song, u64),
+    Render(Arc<Source>, Song, u64, Option<Arc<Backing>>),
+    Bgm(PathBuf),
 }
 
 struct Opened {
@@ -140,6 +144,7 @@ struct Opened {
 enum Done {
     Open(Result<Opened, String>),
     Render(Result<Rendered, String>, u64),
+    Bgm(PathBuf, Result<Arc<Backing>, String>),
 }
 
 /// What to do once unsaved changes are dealt with.
@@ -157,7 +162,19 @@ pub struct CurvePoint {
 }
 
 pub struct App {
+    /// The vocal track as cut and pasted; this is what the notes and engines work on.
     pub src: Option<Arc<Source>>,
+    /// The file as loaded, and the track `src` was built from.
+    recording: Option<Arc<Source>>,
+    built: Vec<crate::tape::Piece>,
+    clipboard: Clip,
+    /// The decoded backing track and the file it came from.
+    pub backing: Option<(PathBuf, Arc<Backing>)>,
+    /// Backing track being read, one picked to be added, and one that could not be read.
+    loading: Option<PathBuf>,
+    adding: Option<PathBuf>,
+    unreadable: Option<PathBuf>,
+    pub bgm_drag: Option<BgmDrag>,
     audio: PathBuf,
     project: Option<PathBuf>,
     pub song: Song,
@@ -217,6 +234,14 @@ impl App {
         let song = Song::new(vec![]);
         App {
             src: None,
+            recording: None,
+            built: vec![],
+            clipboard: vec![],
+            backing: None,
+            loading: None,
+            adding: None,
+            unreadable: None,
+            bgm_drag: None,
             audio: PathBuf::new(),
             project: None,
             base: song.clone(),
@@ -310,7 +335,7 @@ impl App {
         let (project, song) = match o.project {
             Some((path, song)) => (Some(path), song),
             None => {
-                let keep = Song { notes, ..self.song.clone() }; // tempo, key and engines carry over to the next recording
+                let keep = Song { notes, tape: vec![], ..self.song.clone() }; // tempo, key, engines and backing track carry over
                 (None, keep)
             }
         };
@@ -320,7 +345,8 @@ impl App {
         (self.drag, self.rendered, self.levels, self.drawn, self.export) = (None, None, None, None, None);
         self.cursor = 0.0;
         self.view = View::default();
-        self.src = Some(o.src);
+        (self.recording, self.src, self.built) = (Some(o.src.clone()), Some(o.src), vec![]);
+        (self.clipboard, self.unreadable, self.adding, self.bgm_drag) = (vec![], None, None, None);
         if found == 0 {
             self.message = Some(("No pitched notes found in this recording. Effects and timing still work on what was found.".into(), false));
         }
@@ -328,9 +354,106 @@ impl App {
     }
 
     fn submit(&mut self) {
-        if let Some(src) = &self.src {
+        self.sync_tape();
+        if let Some(src) = self.src.clone() {
             self.asked += 1;
-            self.jobs.send(Job::Render(src.clone(), self.song.clone(), self.asked)).expect("the worker runs as long as the window");
+            let backing = self.heard_backing().map(|b| b.1.clone());
+            self.send(Job::Render(src, self.song.clone(), self.asked, backing));
+        }
+    }
+
+    fn send(&self, job: Job) {
+        self.jobs.send(job).expect("the worker runs as long as the window");
+    }
+
+    /// The loaded backing track, if the song has it and it is not muted.
+    fn heard_backing(&self) -> Option<&(PathBuf, Arc<Backing>)> {
+        let want = self.song.bgm.as_ref().filter(|b| !b.mute)?;
+        self.backing.as_ref().filter(|b| b.0 == want.path)
+    }
+
+    /// Rebuilds the track after it was cut or pasted, or an undo changed it back.
+    fn sync_tape(&mut self) {
+        let Some(recording) = &self.recording else { return };
+        if self.built == self.song.tape {
+            return;
+        }
+        let track = || Arc::new(recording.assemble(&self.song.tape, &self.song.notes));
+        self.src = Some(if self.song.tape.is_empty() { recording.clone() } else { track() });
+        self.built = self.song.tape.clone();
+        (self.drawn, self.levels) = (None, None);
+    }
+
+    /// Reads the backing track the song names, if it is not in memory yet.
+    fn sync_bgm(&mut self) {
+        let Some(want) = self.song.bgm.as_ref().map(|b| b.path.clone()) else { return };
+        let loaded = self.backing.as_ref().is_some_and(|b| b.0 == want);
+        if !loaded && self.loading.is_none() && self.unreadable.as_ref() != Some(&want) {
+            self.loading = Some(want.clone());
+            self.send(Job::Bgm(want));
+        }
+    }
+
+    /// Puts this file under the vocal once it has been read.
+    pub fn add_bgm(&mut self, path: PathBuf) {
+        (self.adding, self.loading, self.unreadable) = (Some(path.clone()), Some(path.clone()), None);
+        self.send(Job::Bgm(path));
+    }
+
+    pub fn ask_bgm(&mut self) {
+        let dialog = rfd::FileDialog::new().add_filter("Audio", &["wav", "flac", "mp3", "ogg", "m4a", "aif", "aiff"]);
+        if let Some(p) = dialog.pick_file() {
+            self.add_bgm(p);
+        }
+    }
+
+    /// Lays the grid over the backing track: its tempo, and bar 1 on its first beat.
+    pub fn fit_grid(&mut self) {
+        let Some(bgm) = &self.song.bgm else { return };
+        let tempo = self.backing.as_ref().filter(|b| b.0 == bgm.path).and_then(|b| b.1.tempo);
+        let Some((bpm, first)) = tempo else {
+            self.message = Some(("No steady beat found in the backing track. Set the BPM and \"Bar 1 at\" by hand.".into(), false));
+            return;
+        };
+        let mut at = bgm.start + first;
+        if !(-60.0..=600.0).contains(&at) {
+            at = at.rem_euclid(60.0 / bpm * self.song.beats_per_bar as f64);
+        }
+        (self.song.bpm, self.song.grid_start) = (bpm, at);
+        self.message = Some((format!("The grid now follows the backing track: {bpm} BPM. Ctrl+Z takes it back."), false));
+    }
+
+    pub fn loading_bgm(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    fn bgm_loaded(&mut self, path: PathBuf, result: Result<Arc<Backing>, String>) {
+        if self.loading.as_ref() == Some(&path) {
+            self.loading = None;
+        }
+        let added = self.adding.as_ref() == Some(&path);
+        if added {
+            self.adding = None;
+        }
+        match result {
+            Ok(b) => {
+                if added {
+                    let trim = (0.0, b.duration());
+                    self.song.bgm = Some(Bgm { path: path.clone(), start: 0.0, trim, gain_db: 0.0, mute: false });
+                }
+                self.backing = Some((path, b));
+                if added {
+                    self.fit_grid();
+                } else {
+                    self.submit();
+                }
+            }
+            Err(e) => {
+                if !added {
+                    self.unreadable = Some(path.clone());
+                }
+                self.message = Some((format!("Backing track {}: {e}", path.display()), true));
+            }
         }
     }
 
@@ -345,7 +468,9 @@ impl App {
                 }
             }
         };
-        let project = Project { version: 1, audio: self.audio.clone(), song: self.song.clone() };
+        // an older FreqEnforcer would drop the cuts and the backing track, so it must not open such a project
+        let version = if self.song.tape.is_empty() && self.song.bgm.is_none() { 1 } else { 2 };
+        let project = Project { version, audio: self.audio.clone(), song: self.song.clone() };
         // write beside the file first, so a failed save cannot damage the old one
         let temp = path.with_extension("freq.part");
         let text = serde_json::to_string(&project).expect("a song has nothing JSON cannot hold");
@@ -368,22 +493,30 @@ impl App {
             self.message = Some(("There is nothing to export: the last edit could not be rendered. Undo it first.".into(), true));
             return;
         }
-        let name = format!("{} (edited).wav", self.audio.file_stem().unwrap_or_default().to_string_lossy());
+        let kind = if self.song.bgm.as_ref().is_some_and(|b| !b.mute) { "mix" } else { "edited" };
+        let name = format!("{} ({kind}).wav", self.audio.file_stem().unwrap_or_default().to_string_lossy());
         self.export = rfd::FileDialog::new().add_filter("WAV", &["wav"]).set_file_name(name).save_file();
     }
 
     /// Writes the export once the render on hand is the latest one.
     fn export_when_ready(&mut self) {
-        if self.got != self.asked {
+        let bgm = self.song.bgm.as_ref().filter(|b| !b.mute);
+        if self.got != self.asked || (bgm.is_some() && self.loading.is_some()) {
             return;
         }
         let (Some(r), Some(src)) = (&self.rendered, &self.src) else { return };
         let Some(path) = self.export.take() else { return };
-        self.message = Some(if path == self.audio {
-            ("Pick another name: this would overwrite the recording you are editing.".into(), true)
+        self.message = Some(if path == self.audio || bgm.is_some_and(|b| b.path == path) {
+            ("Pick another name: this would overwrite a file you are working from.".into(), true)
+        } else if bgm.is_some() && r.mix.is_none() {
+            ("The backing track is not loaded. Mute or remove it to export the vocal alone.".into(), true)
         } else {
-            match write_wav(&path, &r.audio, src.sr, r.peak) {
-                Ok(true) => (format!("Exported {}, turned down to fit (peak was {:.1} dB over)", path.display(), 20.0 * r.peak.log10()), false),
+            let (x, channels, sr, peak) = match &r.mix {
+                Some(m) if bgm.is_some() => (&m.x[..], 2, m.sr, m.peak),
+                _ => (&r.audio[..], 1, src.sr, r.peak),
+            };
+            match write_wav(&path, x, channels, sr, peak) {
+                Ok(true) => (format!("Exported {}, turned down to fit (peak was {:.1} dB over)", path.display(), 20.0 * peak.log10()), false),
                 Ok(false) => (format!("Exported {}", path.display()), false),
                 Err(e) => (format!("The export failed: {e}"), true),
             }
@@ -399,7 +532,8 @@ impl App {
             return None;
         }
         if self.player.is_none() {
-            match Player::new(self.src.as_ref()?.sr) {
+            self.src.as_ref()?;
+            match Player::new(self.rate()) {
                 Ok(p) => self.player = Some(p),
                 Err(e) => self.message = Some((e, true)),
             }
@@ -408,14 +542,38 @@ impl App {
         self.player.as_ref()
     }
 
+    /// The rate of what would play now.
+    fn rate(&self) -> u32 {
+        let mixed = self.rendered.as_ref().filter(|_| !self.original).and_then(|r| r.mix.as_ref());
+        mixed.map_or_else(|| self.src.as_ref().map_or(44100, |s| s.sr), |m| m.sr)
+    }
+
     /// Hands the current audio to the player.
     fn feed(&mut self) {
+        // the backing track may run at another rate than the vocal, which takes a new stream
+        let rate = self.rate();
+        if let Some(p) = self.player.as_ref().filter(|p| p.sr != rate) {
+            let (at, on) = (p.pos(), p.playing());
+            self.player = None;
+            match Player::new(rate) {
+                Ok(p) => {
+                    p.seek(at);
+                    p.play(on);
+                    self.player = Some(p);
+                    self.set_range();
+                }
+                Err(e) => self.message = Some((e, true)),
+            }
+        }
         if let (Some(p), Some(src)) = (&self.player, &self.src) {
-            // shortcut: the player holds its own copy of the audio, share the buffer if memory gets tight
-            p.set_buffer(match &self.rendered {
-                Some(r) if !self.original => Arc::new(r.audio.clone()),
-                _ => Arc::new(src.x.clone()),
-            });
+            // shortcut: the player holds its own copy of the vocal, share the buffer if memory gets tight
+            match &self.rendered {
+                Some(r) if !self.original => match &r.mix {
+                    Some(m) => p.set_buffer(m.x.clone(), 2),
+                    None => p.set_buffer(Arc::new(r.audio.clone()), 1),
+                },
+                _ => p.set_buffer(Arc::new(src.x.clone()), 1),
+            }
         }
     }
 
@@ -441,7 +599,9 @@ impl App {
     }
 
     fn set_range(&self) {
-        let range = self.loop_range().map(|r| if self.original { (self.map.src(r.0), self.map.src(r.1)) } else { r });
+        // the original has no backing track, so it ends with the vocal
+        let vocal = |t: f64| self.map.src(t.min(self.map.end()));
+        let range = self.loop_range().map(|r| if self.original { (vocal(r.0), vocal(r.1)) } else { r });
         self.player.iter().for_each(|p| p.set_range(range));
     }
 
@@ -451,12 +611,17 @@ impl App {
         }
         match (self.sel.first(), self.sel.last()) {
             (Some(&a), Some(&b)) => Some((self.song.notes[a].out.0, self.song.notes[b].out.1)),
-            _ => Some((0.0, self.map.end())),
+            _ => Some((0.0, self.end())),
         }
     }
 
+    /// When the vocal and the backing track are both over.
+    pub fn end(&self) -> f64 {
+        self.map.end().max(self.song.bgm.as_ref().map_or(0.0, |b| b.end()))
+    }
+
     pub fn seek(&mut self, t: f64) {
-        self.cursor = t.clamp(0.0, self.map.end());
+        self.cursor = t.clamp(0.0, self.end());
         if let Some(p) = &self.player {
             p.seek(if self.original { self.map.src(self.cursor) } else { self.cursor });
         }
@@ -486,6 +651,7 @@ impl App {
     /// Records the edit once the mouse button is up, so a whole drag is one undo step.
     fn commit(&mut self, ctx: &egui::Context) {
         self.song.carry_tails();
+        self.sync_bgm();
         if self.drag.is_none() && !ctx.input(|i| i.pointer.any_down()) && self.song != self.base {
             self.undo.push(std::mem::replace(&mut self.base, self.song.clone()));
             self.redo.clear();
@@ -493,7 +659,63 @@ impl App {
         }
     }
 
+    /// Length of the recording itself.
+    pub fn recorded(&self) -> f64 {
+        self.recording.as_ref().map_or(0.0, |s| s.duration())
+    }
+
+    pub fn delete(&mut self) {
+        let sel = std::mem::take(&mut self.sel);
+        self.song.delete(self.recorded(), &sel);
+    }
+
+    pub fn copy(&mut self, ctx: &egui::Context) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.clipboard = self.song.copy(self.recorded(), &self.sel);
+        // the system clipboard has to hold some text, or Ctrl+V never reaches the window
+        ctx.copy_text(format!("{} from FreqEnforcer", self.who()));
+        self.message = Some((format!("Copied {}. Ctrl+V pastes at the playhead.", self.who()), false));
+    }
+
+    pub fn can_paste(&self) -> bool {
+        !self.clipboard.is_empty()
+    }
+
+    /// Pastes at the playhead, over whatever is there, and leaves the playhead after it for the next one.
+    pub fn paste(&mut self) {
+        let Some(width) = self.clipboard.last().map(|c| c.0.out.1) else { return };
+        let now = self.playhead();
+        let mut at = now;
+        if self.snap_time {
+            // on the grid, without eating into the note that ends at the playhead
+            at = self.song.snap_time(now);
+            if at < now && self.song.notes.iter().any(|n| n.out.1 > at + 1e-6 && n.out.1 <= now + 1e-6) {
+                at += self.song.grid * self.song.beat();
+            }
+        }
+        let at = at.max(0.0);
+        self.sync_tape();
+        let Some(src) = self.src.clone() else { return };
+        self.sel = self.song.paste(&src, self.recorded(), at, &self.clipboard);
+        self.refresh_curve();
+        if !self.playing() {
+            self.seek(at + width);
+        }
+    }
+
+    /// Moves notes in time. The whole vocal moves as one, however far.
+    pub fn move_notes(&mut self, sel: &[usize], dt: f64) {
+        if !sel.is_empty() && sel.len() == self.song.notes.len() {
+            self.song.slide(self.recorded(), dt);
+        } else {
+            self.song.move_time(sel, dt);
+        }
+    }
+
     pub fn cut(&mut self, i: usize, t: f64) {
+        self.sync_tape();
         if let Some(src) = self.src.clone()
             && self.song.split(&src, i, t)
         {
@@ -502,6 +724,7 @@ impl App {
     }
 
     pub fn join(&mut self, i: usize) {
+        self.sync_tape();
         if let Some(src) = self.src.clone()
             && self.song.merge(&src, i)
         {
@@ -525,6 +748,7 @@ impl App {
     }
 
     fn refresh_curve(&mut self) {
+        self.sync_tape();
         let Some(src) = self.src.clone() else { return };
         if self.drawn.as_ref() == Some(&self.song) {
             return;
@@ -611,14 +835,31 @@ impl App {
         }
         for (key, dir) in [(Key::ArrowRight, 1.0), (Key::ArrowLeft, -1.0)] {
             if hit(shift, key) {
-                self.song.move_time(&self.sel, 0.01 * dir);
+                self.move_notes(&self.sel.clone(), 0.01 * dir);
             }
             if hit(none, key) {
-                self.song.move_time(&self.sel, dir * self.song.grid * self.song.beat());
+                self.move_notes(&self.sel.clone(), dir * self.song.grid * self.song.beat());
             }
         }
-        if hit(none, Key::Delete) || hit(none, Key::X) {
+        if hit(none, Key::X) {
             self.toggle_mute();
+        }
+        if hit(none, Key::Delete) || hit(none, Key::Backspace) {
+            self.delete();
+        }
+        // egui turns Ctrl+C, X and V into events of their own
+        let (copy, cut, paste) = ctx.input(|i| {
+            let has = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+            (has(|e| *e == egui::Event::Copy), has(|e| *e == egui::Event::Cut), has(|e| matches!(e, egui::Event::Paste(_))))
+        });
+        if copy || cut {
+            self.copy(ctx);
+        }
+        if cut {
+            self.delete();
+        }
+        if paste {
+            self.paste();
         }
         for (key, dir) in [(Key::Period, 1), (Key::Comma, -1)] {
             if hit(none, key) && !self.song.notes.is_empty() {
@@ -750,7 +991,7 @@ impl App {
         let right = Rect::from_x_y_ranges(middle.right() + 8.0..=buttons.x - 8.0, full.y_range());
         ui.scope_builder(part(right, Layout::right_to_left(Align::Center)), |ui| {
             ui.add_enabled_ui(ready, |ui| {
-                if self.button(ui, false, "Export", "Write the result as a 24-bit WAV (Ctrl+E).") {
+                if self.button(ui, false, "Export", "Write what you hear as a 24-bit WAV: the vocal, over the backing track unless that is muted (Ctrl+E).") {
                     self.ask_export();
                 }
             });
@@ -836,6 +1077,14 @@ impl App {
                     });
                 });
                 ui.separator();
+                let has = self.song.bgm.is_some();
+                if item(ui, ready, if has { "Replace backing track\u{2026}" } else { "Add backing track\u{2026}" }, "") {
+                    self.ask_bgm();
+                }
+                if item(ui, has, "Remove backing track", "") {
+                    self.song.bgm = None;
+                }
+                ui.separator();
                 if item(ui, ready, "Save project", "Ctrl+S") {
                     self.save(false);
                 }
@@ -857,6 +1106,20 @@ impl App {
                 }
                 if item(ui, !self.redo.is_empty(), "Redo", "Ctrl+Y") {
                     self.step_history(false);
+                }
+                ui.separator();
+                if item(ui, !self.sel.is_empty(), "Cut", "Ctrl+X") {
+                    self.copy(ui.ctx());
+                    self.delete();
+                }
+                if item(ui, !self.sel.is_empty(), "Copy", "Ctrl+C") {
+                    self.copy(ui.ctx());
+                }
+                if item(ui, self.can_paste(), "Paste at the playhead", "Ctrl+V") {
+                    self.paste();
+                }
+                if item(ui, !self.sel.is_empty(), "Delete", "Del") {
+                    self.delete();
                 }
                 ui.separator();
                 if item(ui, ready, "Select every note", "Ctrl+A") {
@@ -936,7 +1199,7 @@ impl App {
         ui.ctx().accesskit_node_builder(r.id, |node| node.set_label("Tempo"));
         self.hinted(r, "Tempo of the grid. Drag, or click and type.");
         ui.add_space(4.0);
-        if self.button(ui, self.original, "Original", "Hear the recording without any edit (O).") {
+        if self.button(ui, self.original, "Original", "Hear the vocal without tuning or time stretching, and without the backing track (O).") {
             self.toggle_original();
         }
     }
@@ -956,15 +1219,15 @@ impl App {
                 let mut v = self.song.grid;
                 self.choice(ui, "Grid", 62.0, &mut v, &grids, "Step of the time grid, as a note value. T is triplets.");
                 self.song.grid = v;
-                if self.button(ui, self.snap_time, "Snap time", "Notes you drag land with their vowel on the grid. Alt while dragging turns it off.") {
+                if self.button(ui, self.snap_time, "Snap time", "Notes you drag or paste start on the grid, and the backing track's beat lands on it. Alt while dragging turns it off.") {
                     self.snap_time = !self.snap_time;
                 }
                 self.quantise_menu(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     use PitchEngine as P;
                     use StretchEngine as S;
-                    let stretch = [(S::Lockstep, "Lockstep"), (S::MonoPlus, "Mono+"), (S::SpeechPlus, "Speech+"), (S::Rubberband, "Rubber Band")];
-                    let pitch = [(P::Lockstep, "Lockstep"), (P::World, "WORLD"), (P::Psola, "PSOLA (Praat)")];
+                    let stretch = [(S::Lockstep, "Lockstep"), (S::Turnstile, "Turnstile"), (S::MonoPlus, "Mono+"), (S::SpeechPlus, "Speech+"), (S::Rubberband, "Rubber Band")];
+                    let pitch = [(P::Lockstep, "Lockstep"), (P::Turnstile, "Turnstile"), (P::World, "WORLD"), (P::Psola, "PSOLA (Praat)")];
                     let mut v = self.song.stretch_engine;
                     self.choice(ui, "Stretch", 92.0, &mut v, &stretch, "The engine that changes timing. Lockstep is the default; try another if a stretch sounds wrong.");
                     self.song.stretch_engine = v;
@@ -1288,7 +1551,7 @@ impl App {
         }
         for &i in targets {
             let n = &self.song.notes[i];
-            let (start, end) = (n.src.0 - n.out.0, n.src.1 - n.out.1);
+            let (start, end) = (n.src.0 + n.home - n.out.0, n.src.1 + n.home - n.out.1);
             if start < 0.0 {
                 self.song.move_edge(i, false, start);
                 self.song.move_edge(i, true, end);
@@ -1304,8 +1567,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(r) = &self.rendered {
-                    let over = r.peak > 1.0;
-                    let text = if r.peak > 0.0 { format!("Peak {:.1} dB", 20.0 * r.peak.log10()) } else { "Silent".into() };
+                    let peak = r.mix.as_ref().map_or(r.peak, |m| m.peak);
+                    let over = peak > 1.0;
+                    let text = if peak > 0.0 { format!("Peak {:.1} dB", 20.0 * peak.log10()) } else { "Silent".into() };
                     let text = if over { format!("{text}, too loud") } else { text };
                     ui.label(RichText::new(text.replace('-', "\u{2212}")).color(if over { t.warn } else { t.fg2 }));
                 }
@@ -1457,6 +1721,7 @@ impl App {
                         Err(e) => self.message = Some((e, true)),
                     }
                 }
+                Done::Bgm(path, r) => self.bgm_loaded(path, r),
                 Done::Render(_, id) if id != self.asked => {} // a newer one is on its way, perhaps of another recording
                 Done::Render(r, id) => {
                     self.got = id;
@@ -1558,8 +1823,8 @@ fn open_file(path: &Path) -> Result<Opened, String> {
         return Ok(Opened { src: Arc::new(src), audio: path.into(), project: None });
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot open the project: {e}"))?;
-    let project: Project = serde_json::from_str(&text).map_err(|_| "This is not a FreqEnforcer project, or it is damaged.".to_string())?;
-    if project.version != 1 {
+    let mut project: Project = serde_json::from_str(&text).map_err(|_| "This is not a FreqEnforcer project, or it is damaged.".to_string())?;
+    if !(1..=2).contains(&project.version) {
         return Err("This project was made by a newer FreqEnforcer.".into());
     }
     // the recording may have moved together with the project
@@ -1569,6 +1834,14 @@ fn open_file(path: &Path) -> Result<Opened, String> {
     let src = Source::load(&audio)?;
     if !project.song.fits(&src) {
         return Err(format!("{} is not the recording this project was made with.", audio.display()));
+    }
+    if let Some(bgm) = &mut project.song.bgm
+        && !bgm.path.is_file()
+    {
+        let beside = path.with_file_name(bgm.path.file_name().unwrap_or_default());
+        if beside.is_file() {
+            bgm.path = beside;
+        }
     }
     Ok(Opened { src: Arc::new(src), audio, project: Some((path.into(), project.song)) })
 }
@@ -1586,13 +1859,21 @@ fn worker(inbox: Receiver<Job>, outbox: Sender<Done>, ctx: egui::Context) {
                     let r = catch_unwind(|| open_file(&path)).unwrap_or_else(|_| Err("Opening failed because of a bug in FreqEnforcer.".into()));
                     Done::Open(r)
                 }
+                Job::Bgm(path) => {
+                    let r = catch_unwind(|| Backing::load(&path)).unwrap_or_else(|_| Err("Opening failed because of a bug in FreqEnforcer.".into()));
+                    Done::Bgm(path, r.map(Arc::new))
+                }
                 Job::Render(..) if Some(i) != newest => continue, // only the latest edit matters
-                Job::Render(src, song, id) => {
+                Job::Render(src, song, id, backing) => {
                     if current.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &src)) {
                         renderer = Renderer::default();
                         current = Some(src.clone());
                     }
-                    let r = catch_unwind(AssertUnwindSafe(|| renderer.render(&src, &song)));
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        let mut r = renderer.render(&src, &song);
+                        r.mix = backing.zip(song.bgm.as_ref()).map(|(b, at)| mix(&r.audio, src.sr, &b, at));
+                        r
+                    }));
                     Done::Render(r.map_err(|_| "This edit could not be rendered because of a bug in FreqEnforcer. Undo it to go on.".into()), id)
                 }
             };
@@ -1605,8 +1886,8 @@ fn worker(inbox: Receiver<Job>, outbox: Sender<Done>, ctx: egui::Context) {
 }
 
 /// 24-bit WAV. Returns whether it had to be turned down to avoid clipping.
-fn write_wav(path: &Path, x: &[f32], sr: u32, peak: f32) -> Result<bool, hound::Error> {
-    let spec = hound::WavSpec { channels: 1, sample_rate: sr, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
+fn write_wav(path: &Path, x: &[f32], channels: u16, sr: u32, peak: f32) -> Result<bool, hound::Error> {
+    let spec = hound::WavSpec { channels, sample_rate: sr, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
     let gain = if peak > 1.0 { 0.989 / peak } else { 1.0 };
     let mut w = hound::WavWriter::create(path, spec)?;
     for v in x {
@@ -1625,7 +1906,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("freqenforcer-project-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = |name: &str, s: &Source| {
-            write_wav(&dir.join(name), &s.x, s.sr, 0.0).unwrap();
+            write_wav(&dir.join(name), &s.x, 1, s.sr, 0.0).unwrap();
             dir.join(name)
         };
         let audio = wav("voice.wav", &crate::source::tests::sing(&[(57.0, 0.5, 0.0), (60.0, 0.5, 0.0)]));
@@ -1640,6 +1921,12 @@ mod tests {
         assert!(project(audio.clone(), &song).unwrap().project.unwrap().1 == song);
         assert!(project("Z:/moved/voice.wav".into(), &song).is_ok(), "finds the recording beside the project");
         assert!(project(short, &song).is_err());
+        // cuts and the backing track come back, and a moved backing track is found beside the project
+        let mut cut = song.clone();
+        cut.delete(open_file(&audio).unwrap().src.duration(), &[0]);
+        cut.bgm = Some(Bgm { path: "Z:/moved/voice.wav".into(), start: -1.0, trim: (0.0, 1.0), gain_db: -3.0, mute: true });
+        let back = project(audio.clone(), &cut).unwrap().project.unwrap().1;
+        assert!(back.tape == cut.tape && back.bgm.unwrap().path == audio);
         assert!(project("Z:/gone.wav".into(), &song).is_err());
         std::fs::write(dir.join("a.freq"), "{}").unwrap();
         assert!(open_file(&dir.join("a.freq")).is_err());
@@ -1649,7 +1936,7 @@ mod tests {
     #[test]
     fn export_never_clips() {
         let path = std::env::temp_dir().join(format!("freqenforcer-test-{}.wav", std::process::id()));
-        assert!(write_wav(&path, &[0.5, -2.0, 1.0], 44100, 2.0).unwrap());
+        assert!(write_wav(&path, &[0.5, -2.0, 1.0], 1, 44100, 2.0).unwrap());
         let y: Vec<i32> = hound::WavReader::open(&path).unwrap().samples().map(|s| s.unwrap()).collect();
         std::fs::remove_file(&path).unwrap();
         assert!((y[1] as f32 / 8_388_607.0 + 0.989).abs() < 1e-4 && (y[0] as f32 / 8_388_607.0 - 0.247).abs() < 1e-3);

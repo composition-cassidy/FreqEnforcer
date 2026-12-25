@@ -2,7 +2,7 @@
 //! until something in it changes, so an edit costs one phrase and an untouched phrase is a plain copy.
 use crate::dsp::effects::{self, LimiterSpan};
 use crate::dsp::world::FRAME;
-use crate::dsp::{interp, lerp, lockstep, psola, rubberband, smooth, splice, world};
+use crate::dsp::{interp, lerp, lockstep, psola, rubberband, smooth, splice, turnstile, world};
 use crate::song::{Contour, Note, PitchEngine, Song, StretchEngine, TimeMap};
 use crate::source::{Source, hz};
 use rayon::prelude::*;
@@ -24,6 +24,8 @@ pub struct Phrase {
 }
 
 pub struct Rendered {
+    /// The vocal over the backing track, when there is one to hear.
+    pub mix: Option<crate::audio::Mix>,
     pub audio: Vec<f32>,
     pub peak: f32,
     /// (first output sample including the pad, phrase)
@@ -101,7 +103,7 @@ impl Renderer {
         }
         self.cache.retain(|_, v| v.1 < 10); // keeps the last few states, so undo is instant
         let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs()));
-        Rendered { audio, peak, phrases, sr: src.sr }
+        Rendered { mix: None, audio, peak, phrases, sr: src.sr }
     }
 }
 
@@ -181,20 +183,24 @@ impl Local {
         let formed = per_frame(&|t| edit(t).2.abs()).iter().any(|v| *v > 1e-3);
         let pitched = shifted || formed;
 
-        let lock = |f0: &(dyn Fn(f64) -> f64 + Sync), x: &[f64], n: usize, edit: &(dyn Fn(f64) -> (f64, f64, f64) + Sync)| {
+        let voiced = |s: f64| src.voiced_at(s + self.s0);
+        let cycles = |turnstile: bool, f0: &(dyn Fn(f64) -> f64 + Sync), x: &[f64], n: usize, edit: &(dyn Fn(f64) -> (f64, f64, f64) + Sync)| {
             let e: Vec<(f64, f64, f64)> = (0..lockstep::frames(n, src.sr)).map(|i| edit(i as f64 * lockstep::HOP)).collect();
             let pick = |g: fn(&(f64, f64, f64)) -> f64| e.iter().map(g).collect::<Vec<f64>>();
             // a step in formant between notes is spread over 20 ms
-            lockstep::render(x, src.sr, f0, n, &pick(|e| e.1), &pick(|e| e.0), &smooth(&pick(|e| e.2), 41))
+            let (ratio, at, formant) = (pick(|e| e.1), pick(|e| e.0), smooth(&pick(|e| e.2), 41));
+            if turnstile {
+                turnstile::render(x, src.sr, f0, voiced, n, &ratio, &at, &formant)
+            } else {
+                lockstep::render(x, src.sr, f0, n, &ratio, &at, &formant)
+            }
         };
-        let one_pass = match (pitched, stretched) {
-            (true, true) => song.pitch_engine == PitchEngine::Lockstep && song.stretch_engine == StretchEngine::Lockstep,
-            (true, false) => song.pitch_engine == PitchEngine::Lockstep,
-            (false, true) => song.stretch_engine == StretchEngine::Lockstep,
-            (false, false) => false,
+        let one_pass = |p: PitchEngine, s: StretchEngine| {
+            (pitched || stretched) && (!pitched || song.pitch_engine == p) && (!stretched || song.stretch_engine == s)
         };
-        let mut y = if one_pass {
-            lock(&f0_in, &x, self.len, &|t| {
+        let turnstile = one_pass(PitchEngine::Turnstile, StretchEngine::Turnstile);
+        let mut y = if turnstile || one_pass(PitchEngine::Lockstep, StretchEngine::Lockstep) {
+            cycles(turnstile, &f0_in, &x, self.len, &|t| {
                 let (s, r, f) = edit(t);
                 (s - self.s0, r, f)
             })
@@ -208,14 +214,14 @@ impl Local {
             let tracked = || (0..n).map(|i| if src.voiced_at(time(i) + self.s0) { f0_in(time(i)) } else { 0.0 }).collect::<Vec<f64>>();
             let y = match song.pitch_engine {
                 _ if !pitched => x,
-                PitchEngine::Lockstep => lock(&f0_in, &x, x.len(), &|t| (t, lerp(&ratio, t / FRAME), lerp(&formant, t / FRAME))),
+                PitchEngine::Lockstep | PitchEngine::Turnstile => cycles(song.pitch_engine == PitchEngine::Turnstile, &f0_in, &x, x.len(), &|t| (t, lerp(&ratio, t / FRAME), lerp(&formant, t / FRAME))),
                 PitchEngine::World => world::shift(&x, src.sr, &tracked(), &ratio, &formant),
                 PitchEngine::Psola => psola::shift(&x, src.sr, &tracked(), &ratio, &formant),
             };
             match song.stretch_engine {
                 _ if !stretched => y,
-                StretchEngine::Lockstep => {
-                    lock(&|s| f0_in(s) * lerp(&ratio, s / FRAME), &y, self.len, &|t| (src_at(t * sr) / sr, 1.0, 0.0))
+                StretchEngine::Lockstep | StretchEngine::Turnstile => {
+                    cycles(song.stretch_engine == StretchEngine::Turnstile, &|s| f0_in(s) * lerp(&ratio, s / FRAME), &y, self.len, &|t| (src_at(t * sr) / sr, 1.0, 0.0))
                 }
                 StretchEngine::MonoPlus => splice::mono_plus(&y, src.sr, self.len, src_at, out_at),
                 StretchEngine::SpeechPlus => splice::speech_plus(&y, src.sr, self.len, src_at),
@@ -334,8 +340,8 @@ mod tests {
     #[test]
     fn every_engine_hits_pitch_and_time() {
         let (s, base) = setup();
-        let stretches = [StretchEngine::Lockstep, StretchEngine::MonoPlus, StretchEngine::SpeechPlus, StretchEngine::Rubberband];
-        for pitch in [PitchEngine::Lockstep, PitchEngine::World, PitchEngine::Psola] {
+        let stretches = [StretchEngine::Lockstep, StretchEngine::Turnstile, StretchEngine::MonoPlus, StretchEngine::SpeechPlus, StretchEngine::Rubberband];
+        for pitch in [PitchEngine::Lockstep, PitchEngine::Turnstile, PitchEngine::World, PitchEngine::Psola] {
             for stretch in stretches {
                 let mut song = Song { pitch_engine: pitch, stretch_engine: stretch, ..base.clone() };
                 for i in 0..4 {

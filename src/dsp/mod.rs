@@ -5,6 +5,7 @@ pub mod psola;
 pub mod rubberband;
 pub mod splice;
 pub mod stft;
+pub mod turnstile;
 pub mod world;
 
 /// Linear read of evenly spaced values, clamped at both ends.

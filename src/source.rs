@@ -2,6 +2,7 @@
 use crate::dsp::world::{self, FRAME};
 use crate::dsp::{interp, lerp, median};
 use crate::song::Note;
+use crate::tape::Piece;
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -15,7 +16,7 @@ pub struct Source {
     /// Pitch as a fractional MIDI note every FRAME seconds, interpolated across unvoiced frames.
     pub midi: Vec<f64>,
     pub voiced: Vec<bool>,
-    /// Voiced with a pitch that does not jump about: what the notes are made from. The engines use `voiced`.
+    /// Voiced with a waveform that repeats at that pitch: what the notes are made from. The engines use `voiced`.
     pub melodic: Vec<bool>,
     pub sibilant: Vec<bool>,
     /// Level in dBFS per frame.
@@ -34,7 +35,8 @@ pub fn midi(hz: f64) -> f64 {
     69.0 + 12.0 * (hz / 440.0).log2()
 }
 
-fn decode(path: &Path) -> Result<(Vec<f32>, u32), String> {
+/// The samples interleaved, the number of channels and the rate.
+pub fn decode(path: &Path) -> Result<(Vec<f32>, usize, u32), String> {
     use symphonia::core::errors::Error;
     use symphonia::core::formats::{TrackType, probe::Hint};
     use symphonia::core::io::MediaSourceStream;
@@ -53,7 +55,7 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32), String> {
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &Default::default())
         .map_err(|_| "This audio codec is not supported.".to_string())?;
-    let (mut x, mut sr, mut block) = (vec![], 0, vec![]);
+    let (mut x, mut sr, mut block, mut channels) = (vec![], 0, vec![], 1);
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
@@ -66,22 +68,23 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32), String> {
         }
         match decoder.decode(&packet) {
             Ok(buf) => {
-                let channels = buf.spec().channels().count().max(1);
+                channels = buf.spec().channels().count().max(1);
                 sr = buf.spec().rate();
                 block.resize(buf.samples_interleaved(), 0f32);
                 buf.copy_to_slice_interleaved(&mut block);
-                x.extend(block.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+                x.extend_from_slice(&block);
             }
             Err(Error::DecodeError(_)) => {}
             Err(e) => return Err(format!("The file is damaged: {e}")),
         }
     }
-    Ok((x, sr))
+    Ok((x, channels, sr))
 }
 
 impl Source {
     pub fn load(path: &Path) -> Result<Source, String> {
-        let (x, sr) = decode(path)?;
+        let (x, channels, sr) = decode(path)?;
+        let x = if channels == 1 { x } else { x.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32).collect() };
         Source::new(x, sr)
     }
 
@@ -106,37 +109,89 @@ impl Source {
             .unzip();
         let top = level.iter().copied().fold(-120.0, f64::max);
         let quiet = (top - 45.0).max(-75.0);
-        let sibilant: Vec<bool> = level.iter().zip(&crossings).map(|(l, c)| *l > quiet && *c > 5000.0).collect();
 
         let raw = track(&x, sr, frames);
+        // the tracker finds a pitch in hiss and room noise too, but there the waveform does not repeat at that pitch
+        let repeat: Vec<f64> = (0..frames).into_par_iter().map(|i| repeats(&x, sr, i, raw[i])).collect();
+        let near = |i: usize| i.saturating_sub(2)..(i + 3).min(frames);
+        let clear: Vec<bool> = (0..frames).map(|i| repeat[near(i)].iter().sum::<f64>() > 0.5 * near(i).len() as f64).collect();
+        // two frames wider, because at the edge of a vowel the check still hears the silence beside it
+        let sung: Vec<bool> = (0..frames).map(|i| clear[near(i)].contains(&true)).collect();
+        // a bright vowel crosses zero as often as an s does
+        let sibilant: Vec<bool> = (0..frames).map(|i| level[i] > quiet && crossings[i] > 5000.0 && !clear[i]).collect();
         let mut voiced: Vec<bool> = (0..frames).map(|i| raw[i] > 0.0 && level[i] > quiet && !sibilant[i]).collect();
         flip_short_runs(&mut voiced, false, 3);
         flip_short_runs(&mut voiced, true, 6);
-        // in room noise the tracker finds a pitch too, but it jumps about; a fast vibrato stays below 0.2 semitones a frame
-        let jumps: Vec<f64> = (0..frames)
-            .map(|i| if i > 0 && raw[i] > 0.0 && raw[i - 1] > 0.0 { (midi(raw[i]) - midi(raw[i - 1])).abs() } else { 0.0 })
-            .collect();
-        let mut melodic = voiced.clone();
-        for (a, b) in runs(&voiced) {
-            for i in a..b {
-                let near = &jumps[i.saturating_sub(10).max(a)..(i + 11).min(b)];
-                melodic[i] = near.iter().sum::<f64>() < 0.3 * near.len() as f64;
-            }
-        }
+        let mut melodic: Vec<bool> = voiced.iter().zip(&sung).map(|(v, s)| *v && *s).collect();
         flip_short_runs(&mut melodic, false, 3);
         flip_short_runs(&mut melodic, true, 6);
         // a closed gap may hold frames without a pitch, so the known points come from the tracker
         let known: Vec<(f64, f64)> = (0..frames).filter(|&i| voiced[i] && raw[i] > 0.0).map(|i| (i as f64, midi(raw[i]))).collect();
         let curve = if known.is_empty() { vec![57.0; frames] } else { (0..frames).map(|i| interp(&known, i as f64)).collect() };
 
-        let peaks = x
-            .chunks(PEAK_BLOCK)
-            .map(|c| c.iter().fold((0f32, 0f32), |(a, b), v| (a.min(*v), b.max(*v))))
-            .collect();
+        let peaks = peaks(&x);
         let mut s = Source { sr, x, midi: curve, voiced, melodic, sibilant, level, peaks, phrases: vec![], notes: vec![] };
         s.notes = s.detect(quiet);
         s.phrases = s.cut_phrases();
         Ok(s)
+    }
+
+    /// The vocal track an edit plays from: pieces of this recording and silence, end to end, with a 3 ms fade at
+    /// every cut so it does not click. The analysis comes along, so nothing is tracked again.
+    pub fn assemble(&self, tape: &[Piece], notes: &[Note]) -> Source {
+        if tape.is_empty() {
+            return self.with(self.x.clone(), self.midi.clone(), self.voiced.clone(), self.melodic.clone(), self.sibilant.clone(), self.level.clone(), notes);
+        }
+        let sr = self.sr as f64;
+        let ramp = (sr * 0.003) as usize;
+        let mut x = Vec::new();
+        let mut starts = vec![];
+        let mut t = 0.0;
+        for (k, p) in tape.iter().enumerate() {
+            starts.push(t);
+            t += p.len;
+            let first = x.len();
+            let n = ((t * sr).round() as usize).saturating_sub(first);
+            let Some(from) = p.from else {
+                x.resize(first + n, 0.0);
+                continue;
+            };
+            let from = (from * sr).round() as usize;
+            x.extend((0..n).map(|i| {
+                let fade_in = if k > 0 { ((i + 1) as f32 / ramp as f32).min(1.0) } else { 1.0 };
+                let fade_out = if k + 1 < tape.len() { ((n - i) as f32 / ramp as f32).min(1.0) } else { 1.0 };
+                self.x.get(from + i).copied().unwrap_or(0.0) * fade_in * fade_out
+            }));
+        }
+        let frames = (x.len() as f64 / sr / FRAME) as usize + 1;
+        let mut k = 0;
+        // for each frame of the track, the frame of the recording it comes from
+        let at: Vec<Option<usize>> = (0..frames)
+            .map(|i| {
+                let t = i as f64 * FRAME;
+                while k + 1 < tape.len() && t >= starts[k + 1] {
+                    k += 1;
+                }
+                tape[k].from.map(|f| (((f + t - starts[k]) / FRAME).round().max(0.0) as usize).min(self.midi.len() - 1))
+            })
+            .collect();
+        let mut last = self.midi[0];
+        let midi = at.iter().map(|j| {
+            last = j.map_or(last, |j| self.midi[j]);
+            last
+        });
+        let midi = midi.collect();
+        let flags = |v: &[bool]| at.iter().map(|j| j.is_some_and(|j| v[j])).collect();
+        let level = at.iter().map(|j| j.map_or(-120.0, |j| self.level[j])).collect();
+        self.with(x, midi, flags(&self.voiced), flags(&self.melodic), flags(&self.sibilant), level, notes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with(&self, x: Vec<f32>, midi: Vec<f64>, voiced: Vec<bool>, melodic: Vec<bool>, sibilant: Vec<bool>, level: Vec<f64>, notes: &[Note]) -> Source {
+        let peaks = peaks(&x);
+        let mut s = Source { sr: self.sr, x, midi, voiced, melodic, sibilant, level, peaks, phrases: vec![], notes: notes.to_vec() };
+        s.phrases = s.cut_phrases();
+        s
     }
 
     pub fn duration(&self) -> f64 {
@@ -151,7 +206,7 @@ impl Source {
         self.voiced[((t / FRAME).round().max(0.0) as usize).min(self.voiced.len() - 1)]
     }
 
-    /// Whether the pitch at `t` is steady enough to be part of the melody.
+    /// Whether the pitch at `t` is clear enough to be part of the melody.
     pub fn melodic_at(&self, t: f64) -> bool {
         self.melodic[((t / FRAME).round().max(0.0) as usize).min(self.melodic.len() - 1)]
     }
@@ -249,6 +304,11 @@ impl Source {
     }
 }
 
+/// (min, max) of every PEAK_BLOCK samples.
+fn peaks(x: &[f32]) -> Vec<(f32, f32)> {
+    x.chunks(PEAK_BLOCK).map(|c| c.iter().fold((0f32, 0f32), |(a, b), v| (a.min(*v), b.max(*v)))).collect()
+}
+
 /// F0 of a long file: 8 s pieces with half a second of context, tracked in parallel.
 fn track(x: &[f32], sr: u32, frames: usize) -> Vec<f64> {
     const PIECE: usize = 8; // whole seconds, so pieces start on a sample and on a frame
@@ -266,6 +326,29 @@ fn track(x: &[f32], sr: u32, frames: usize) -> Vec<f64> {
     let mut f = pieces.concat();
     f.resize(frames, 0.0);
     f
+}
+
+/// How alike two neighbouring periods of `f0` are around frame `i`: near 1 in a voice, near 0 in noise.
+fn repeats(x: &[f32], sr: u32, i: usize, f0: f64) -> f64 {
+    if f0 <= 0.0 {
+        return 0.0;
+    }
+    let period = (sr as f64 / f0).round() as usize;
+    let len = period.max(sr as usize / 200); // 5 ms, so a high pitch is not judged on a few samples
+    let Some(last) = x.len().checked_sub(len + period + 2) else { return 0.0 };
+    let start = ((i as f64 * FRAME * sr as f64) as usize).saturating_sub((len + period) / 2).min(last);
+    let a = &x[start..start + len];
+    // the period is only known to a sample or two
+    (period.saturating_sub(2)..=period + 2)
+        .map(|lag| {
+            let (mut ab, mut aa, mut bb) = (0.0, 1e-12, 1e-12);
+            for (&p, &q) in a.iter().zip(&x[start + lag..]) {
+                let (p, q) = (p as f64, q as f64);
+                (ab, aa, bb) = (ab + p * q, aa + p * p, bb + q * q);
+            }
+            ab / (aa * bb).sqrt()
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Spans of `true`.
@@ -297,18 +380,23 @@ fn steady(pitch: &[f64]) -> Vec<f64> {
 }
 
 /// Cuts one voiced run into notes. Finds the piecewise-constant pitch with the least squared error, where every extra
-/// note costs a penalty; a clear dip in level lowers it, so repeated notes on one pitch are still told apart.
+/// note costs a penalty; a clear dip in level lowers it, so repeated notes on one pitch are still told apart. Glides
+/// cost nothing, or a falling word would become a staircase of short notes.
 fn segment(pitch: &[f64], level: &[f64]) -> Vec<usize> {
     const MIN: usize = 12; // frames
+    const GLIDE: f64 = 0.1; // semitones per frame
     const PENALTY: f64 = 8.0; // semitones^2 * frames: one semitone held for 80 ms either side pays for a cut
     let n = pitch.len();
-    let (mut s, mut s2) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+    let (mut w, mut s, mut s2) = (vec![0.0; n + 1], vec![0.0; n + 1], vec![0.0; n + 1]);
     let mean = pitch.iter().sum::<f64>() / n as f64;
     for i in 0..n {
-        s[i + 1] = s[i] + pitch[i] - mean;
-        s2[i + 1] = s2[i] + (pitch[i] - mean).powi(2);
+        let (a, b) = (i.saturating_sub(3), (i + 3).min(n - 1));
+        let still = if (pitch[b] - pitch[a]).abs() > GLIDE * (b - a) as f64 { 0.0 } else { 1.0 };
+        w[i + 1] = w[i] + still;
+        s[i + 1] = s[i] + still * (pitch[i] - mean);
+        s2[i + 1] = s2[i] + still * (pitch[i] - mean).powi(2);
     }
-    let cost = |a: usize, b: usize| s2[b] - s2[a] - (s[b] - s[a]).powi(2) / (b - a) as f64;
+    let cost = |a: usize, b: usize| s2[b] - s2[a] - (s[b] - s[a]).powi(2) / (w[b] - w[a]).max(1.0);
     let penalty = |i: usize| {
         let max = |r: &[f64]| r.iter().copied().fold(f64::MIN, f64::max);
         let (l, r) = (&level[i.saturating_sub(20)..i], &level[i..(i + 20).min(n)]);
@@ -368,6 +456,40 @@ pub mod tests {
         assert!((s.notes[1].src.0 - 1.0).abs() < 0.03 && s.notes[1].joined && !s.notes[0].joined);
         assert_eq!(s.phrases.len(), 2);
         assert!(s.notes.iter().all(|n| (n.orig - n.orig.round()).abs() < 0.15));
+    }
+
+    #[test]
+    fn keeps_slides_and_bright_vowels() {
+        let sr = 44100;
+        let voice = |fall: f64, loud: fn(i32) -> f64| {
+            let mut p = 0.0;
+            let x = (0..sr * 6 / 10).map(|i| {
+                let t = i as f64 / sr as f64;
+                p += hz(66.0 - fall * (t - 0.2).clamp(0.0, 0.2) / 0.2) / sr as f64;
+                (0.02 * (1..40).map(|h| (TAU * h as f64 * p).sin() * loud(h)).sum::<f64>()) as f32
+            });
+            Source::new(x.collect(), sr as u32).unwrap()
+        };
+        let share = |v: &[bool]| v[10..110].iter().filter(|b| **b).count();
+        // speech falls an octave in 0.2 s; that is one or two notes, not a staircase
+        let s = voice(12.0, |h| 1.0 / h as f64);
+        assert_eq!(share(&s.melodic), 100);
+        assert!(s.notes.len() <= 2 && s.notes.iter().all(|n| n.pitched), "{}", s.notes.len());
+        // a bright vowel crosses zero as often as an s
+        let s = voice(1.0, |h| if h > 20 { 1.0 } else { 0.1 });
+        assert_eq!((share(&s.melodic), share(&s.sibilant)), (100, 0));
+    }
+
+    #[test]
+    fn tracks_the_same_on_any_thread() {
+        let run = || {
+            let s = sing(&[(57.0, 0.5, 0.3), (60.0, 0.4, 0.0), (64.0, 0.5, 0.3), (55.0, 0.4, 0.2)]);
+            (s.midi, s.voiced)
+        };
+        let want = run();
+        let threads: Vec<_> = (0..24).map(|_| std::thread::spawn(run)).collect();
+        let differ = threads.into_iter().map(|t| t.join().unwrap()).filter(|got| *got != want).count();
+        assert_eq!(differ, 0, "of 24 runs");
     }
 
     #[test]

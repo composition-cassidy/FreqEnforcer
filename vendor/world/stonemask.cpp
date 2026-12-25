@@ -99,7 +99,8 @@ static double FixF0(const double *power_spectrum, const double *numerator_i,
   double *instantaneous_frequency_list = new double[number_of_harmonics];
   int index;
   for (int i = 0; i < number_of_harmonics; ++i) {
-    index = matlab_round(initial_f0 * fft_size / fs * (i + 1));
+    // FreqEnforcer: below 13.2 kHz a high note puts upper harmonics past Nyquist, outside both buffers
+    index = MyMinInt(fft_size / 2, matlab_round(initial_f0 * fft_size / fs * (i + 1)));
     instantaneous_frequency_list[i] = power_spectrum[index] == 0.0 ? 0.0 :
       static_cast<double>(index) * fs / fft_size +
       numerator_i[index] / power_spectrum[index] * fs / 2.0 / world::kPi;

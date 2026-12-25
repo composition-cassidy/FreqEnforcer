@@ -113,14 +113,14 @@ fn editing_by_hand() {
     wait(&mut h);
     assert_eq!(h.state().song, start);
 
-    // time: the vowel lands on the 1/16 grid and the joined neighbour follows
+    // time: the note starts on the 1/16 grid and the joined neighbour follows
     let p = at(&h, 1);
     drag(&mut h, p, p + vec2(40.0, 2.0), Modifiers::NONE);
     let s = h.state().song.clone();
     let moved = s.notes[1].out.0 - start.notes[1].out.0;
     assert!(moved > 0.05, "{moved}");
-    let vowel = h.state().map.out(s.notes[1].onset);
-    assert!((vowel - s.snap_time(vowel)).abs() < 1e-6);
+    let begins = s.notes[1].out.0;
+    assert!((begins - s.snap_time(begins)).abs() < 1e-6);
     assert_eq!(s.notes[0].out.1, s.notes[1].out.0);
     assert_eq!(s.notes[1].pitch, start.notes[1].pitch);
 
@@ -372,6 +372,18 @@ fn screenshots() {
     h.run_steps(2);
     let p = at(&h, b);
     drag(&mut h, p - vec2(20.0, 0.0), p + vec2(60.0, -50.0), Modifiers::NONE);
+    if let Some(bgm) = std::env::var_os("FREQ_BGM") {
+        h.state_mut().add_bgm(bgm.into());
+        for _ in 0..1000 {
+            h.step();
+            if h.state().song.bgm.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.state_mut().song.bgm.as_mut().unwrap().start = 0.7;
+        wait(&mut h);
+    }
     h.state_mut().limiter_open = true;
     h.state_mut().song.notes[b].ceilings[1] = -15.0;
     h.state_mut().song.notes[a].mute = true;
@@ -391,4 +403,122 @@ fn screenshots() {
     h.state_mut().set_theme(&ctx, Theme::Contrast);
     h.run_steps(5);
     shot(&mut h, "4-contrast-small.png");
+}
+
+#[test]
+fn cut_paste_delete_and_trim_change_the_audio() {
+    let path = recording();
+    let mut h = window(path.clone(), (1360.0, 800.0));
+    std::fs::remove_file(path).unwrap();
+    let start = h.state().song.clone();
+    let heard = |h: &Harness<App>, a: f64, b: f64| {
+        let y = &h.state().rendered.as_ref().unwrap().audio;
+        y[(a * 44100.0) as usize..((b * 44100.0) as usize).min(y.len())].iter().fold(0f32, |m, v| m.max(v.abs()))
+    };
+
+    // Delete takes the note and its sound out, and undo brings both back
+    let p = at(&h, 1);
+    click(&mut h, p, 1);
+    h.key_press(Key::Delete);
+    wait(&mut h);
+    let gone = start.notes[1].out;
+    assert_eq!(h.state().song.notes.len(), start.notes.len() - 1);
+    assert_eq!(heard(&h, gone.0 + 0.01, gone.1 - 0.01), 0.0);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    wait(&mut h);
+    assert_eq!(h.state().song, start);
+
+    // copy one note, paste it after the others, twice
+    let p = at(&h, 0);
+    click(&mut h, p, 1);
+    h.event(Event::Copy);
+    h.run_steps(2);
+    let end = start.notes.last().unwrap().out.1;
+    h.state_mut().seek(end);
+    for k in 1..=2 {
+        h.event(Event::Paste("notes".into()));
+        wait(&mut h);
+        assert_eq!(h.state().song.notes.len(), start.notes.len() + k);
+    }
+    let n = h.state().song.notes.clone();
+    let (a, b) = (&n[n.len() - 2], &n[n.len() - 1]);
+    assert!(b.out.0 >= a.out.1 - 1e-6 && (b.len() - start.notes[0].len()).abs() < 1e-6);
+    assert!(heard(&h, b.out.0 + 0.1, b.out.1 - 0.1) > 0.1);
+
+    // Ctrl+X takes it away again
+    h.event(Event::Cut);
+    wait(&mut h);
+    assert_eq!(h.state().song.notes.len(), start.notes.len() + 1);
+
+    // with the main tool an edge trims: the note gets shorter at the same speed
+    h.key_press(Key::Escape);
+    h.key_press(Key::Z);
+    h.run_steps(30);
+    let (c, v) = (canvas(&h), &h.state().view);
+    let n = h.state().song.notes[3].clone();
+    let edge = c.min + vec2(((n.out.1 - v.x0) * v.sx) as f32 - 2.0, ((v.top - n.pitch) * v.sy) as f32);
+    let by = vec2((-0.2 * v.sx) as f32, 0.0);
+    drag(&mut h, edge, edge + by, Modifiers::ALT);
+    let after = h.state().song.notes[3].clone();
+    assert!(after.len() < n.len() - 0.1, "{} {}", after.len(), n.len());
+    assert!((after.len() - (after.src.1 - after.src.0)).abs() < 1e-6);
+}
+
+#[test]
+fn a_backing_track_is_placed_heard_and_saved() {
+    let (path, bgm) = (recording(), recording().with_extension("bgm.wav"));
+    std::fs::copy(&path, &bgm).unwrap();
+    let mut h = window(path.clone(), (1360.0, 800.0));
+    std::fs::remove_file(path).unwrap();
+    h.get_by_label("Add a backing track"); // offered before there is one
+    h.state_mut().add_bgm(bgm.clone());
+    for _ in 0..500 {
+        h.step();
+        if h.state().song.bgm.is_some() && !h.state().rendering() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.run_steps(30);
+    wait(&mut h);
+    std::fs::remove_file(bgm).unwrap();
+    let mix = h.state().rendered.as_ref().unwrap().mix.as_ref().expect("the vocal is heard over it");
+    assert_eq!(mix.sr, 44100);
+    let vocal = h.state().rendered.as_ref().unwrap().audio.clone();
+    assert!((mix.x[2 * 20000] - 2.0 * vocal[20000]).abs() < 1e-4);
+
+    // with Snap time on, the track's beat lands on a beat of the grid
+    let lane = h.get_by_label("Backing track").rect();
+    let sx = h.state().view.sx;
+    let from = pos2(lane.center().x, lane.center().y);
+    drag(&mut h, from, from + vec2((0.6 * sx) as f32, 0.0), Modifiers::NONE);
+    let (bgm, song) = (h.state().song.bgm.clone().unwrap(), h.state().song.clone());
+    let anchor = h.state().backing.as_ref().unwrap().1.tempo.map_or(bgm.trim.0, |t| t.1);
+    let beats = (bgm.start + anchor - song.grid_start) / song.beat();
+    assert!((beats - beats.round()).abs() < 1e-6 && bgm.start > 0.2, "{beats} {}", bgm.start);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    wait(&mut h);
+
+    // without it, drag it along the time line, then trim its start
+    h.state_mut().snap_time = false;
+    let lane = h.get_by_label("Backing track").rect();
+    let sx = h.state().view.sx;
+    let from = pos2(lane.center().x, lane.center().y);
+    drag(&mut h, from, from + vec2((0.5 * sx) as f32, 0.0), Modifiers::NONE);
+    let placed = h.state().song.bgm.clone().unwrap();
+    assert!((placed.start - 0.5).abs() < 0.02, "{}", placed.start);
+    let lane = h.get_by_label("Backing track").rect();
+    let from = pos2(lane.left() + 2.0, lane.center().y);
+    drag(&mut h, from, from + vec2((0.3 * sx) as f32, 0.0), Modifiers::NONE);
+    let trimmed = h.state().song.bgm.clone().unwrap();
+    assert!((trimmed.trim.0 - 0.3).abs() < 0.02 && trimmed.start == placed.start, "{trimmed:?}");
+
+    // one undo step each
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    wait(&mut h);
+    assert_eq!(h.state().song.bgm, Some(placed));
+    h.state_mut().song.bgm.as_mut().unwrap().mute = true;
+    h.run_steps(3);
+    wait(&mut h);
+    assert!(h.state().rendered.as_ref().unwrap().mix.is_none());
 }

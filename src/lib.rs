@@ -6,4 +6,6 @@ pub mod editor;
 pub mod render;
 pub mod song;
 pub mod source;
+pub mod tape;
+pub mod tempo;
 pub mod theme;

@@ -1,6 +1,6 @@
 [package]
 name = "freqenforcer"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 description = "Note-based pitch and timing editor for vocals"
 license = "GPL-2.0-or-later"   # it links Rubber Band, which is GPL

@@ -3,6 +3,7 @@ use crate::dsp::effects::HARMONICS;
 use crate::dsp::world::FRAME;
 use crate::dsp::{interp, lerp, smooth};
 use crate::source::Source;
+use crate::tape::Piece;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -68,6 +69,28 @@ pub struct Note {
     pub rollback: f64,
     /// Harmonic limiter: dB below each harmonic's own peak, 0 = off.
     pub ceilings: [f64; HARMONICS],
+    /// `src.0 + home` is when it was sung (or pasted); `src` itself moves as the track is cut up.
+    #[serde(default)]
+    pub home: f64,
+}
+
+/// A backing track under the vocal.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Bgm {
+    pub path: std::path::PathBuf,
+    /// When the start of the file plays, in seconds; before 0 its beginning is left out.
+    pub start: f64,
+    /// The part of the file that plays, in seconds.
+    pub trim: (f64, f64),
+    pub gain_db: f64,
+    pub mute: bool,
+}
+
+impl Bgm {
+    /// When the last of it has played.
+    pub fn end(&self) -> f64 {
+        self.start + self.trim.1
+    }
 }
 
 impl Note {
@@ -97,6 +120,7 @@ impl Note {
             low_cut: 0.0,
             rollback: 0.0,
             ceilings: [0.0; HARMONICS],
+            home: 0.0,
         }
     }
 
@@ -106,16 +130,20 @@ impl Note {
 
     /// Back to how it was sung, where it was sung.
     pub fn reset(&mut self) {
-        *self = Note::new(self.src, self.onset, self.orig, self.pitched, self.joined);
+        *self = self.sung();
+    }
+
+    fn sung(&self) -> Note {
+        Note { home: self.home, ..Note::new(self.src, self.onset, self.orig, self.pitched, self.joined) }
     }
 
     /// Whether anything about it differs from how it was sung.
     pub fn edited(&self) -> bool {
-        *self != Note::new(self.src, self.onset, self.orig, self.pitched, self.joined)
+        *self != self.sung()
     }
 
     /// Time handles including the one the attack setting stands for.
-    fn warp(&self) -> Vec<(f64, f64)> {
+    pub(crate) fn warp(&self) -> Vec<(f64, f64)> {
         let mut w = self.handles.clone();
         let head = (0.08 / (self.src.1 - self.src.0)).min(0.3);
         let moved = (head * 2f64.powf(-self.attack)).min(0.7);
@@ -129,6 +157,7 @@ impl Note {
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum PitchEngine {
     Lockstep,
+    Turnstile,
     World,
     Psola,
 }
@@ -136,6 +165,7 @@ pub enum PitchEngine {
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum StretchEngine {
     Lockstep,
+    Turnstile,
     MonoPlus,
     SpeechPlus,
     Rubberband,
@@ -195,6 +225,11 @@ pub struct Song {
     pub scale: usize,
     pub pitch_engine: PitchEngine,
     pub stretch_engine: StretchEngine,
+    /// The vocal track after cutting and pasting; empty is the recording as it is.
+    #[serde(default)]
+    pub tape: Vec<Piece>,
+    #[serde(default)]
+    pub bgm: Option<Bgm>,
 }
 
 impl Song {
@@ -209,6 +244,8 @@ impl Song {
             scale: 0,
             pitch_engine: PitchEngine::Lockstep,
             stretch_engine: StretchEngine::Lockstep,
+            tape: vec![],
+            bgm: None,
         }
     }
 
@@ -216,9 +253,17 @@ impl Song {
     pub fn fits(&self, src: &Source) -> bool {
         let ordered = |v: &[(f64, f64)]| v.iter().all(|s| s.0.is_finite() && s.1 > s.0 && s.0 >= 0.0) && v.windows(2).all(|w| w[0].1 <= w[1].0 + 1e-6);
         let spans = |f: fn(&Note) -> (f64, f64)| self.notes.iter().map(f).collect::<Vec<_>>();
+        let dur = src.duration();
+        let tape = self.tape_len(dur);
+        let piece = |p: &Piece| p.len > 0.0 && p.from.is_none_or(|f| f >= -0.01 && f + p.len <= dur + 0.01);
+        let bgm = |b: &Bgm| b.start.abs() < 3600.0 && b.gain_db.is_finite() && b.trim.0 >= 0.0 && b.trim.1 > b.trim.0 && b.trim.1 < 3600.0;
         ordered(&spans(|n| n.src))
+            && tape < 3600.0
+            && self.tape.iter().all(piece)
+            && self.bgm.as_ref().is_none_or(bgm)
+            && self.notes.iter().all(|n| n.home.is_finite())
             && ordered(&spans(|n| n.out))
-            && self.notes.last().is_none_or(|n| n.src.1 <= src.duration() + 0.01 && n.out.1 < 3600.0)
+            && self.notes.last().is_none_or(|n| n.src.1 <= tape + 0.01 && n.out.1 < 3600.0)
             && self.notes.iter().all(|n| (0.0..=127.0).contains(&n.pitch))
             && (20.0..=400.0).contains(&self.bpm)
             && self.beats_per_bar > 0

@@ -26,7 +26,7 @@ pub fn frames(n: usize, sr: u32) -> usize {
 }
 
 /// Four-tap Lagrange weights for a read at fraction `d` after the second tap.
-fn cubic(d: f64) -> [f64; 4] {
+pub(super) fn cubic(d: f64) -> [f64; 4] {
     [
         -d * (d - 1.) * (d - 2.) / 6.,
         (d + 1.) * (d - 1.) * (d - 2.) / 2.,
@@ -36,7 +36,7 @@ fn cubic(d: f64) -> [f64; 4] {
 }
 
 /// Band-limited 4x upsampling, so that cubic reads stay clean in the highs.
-fn upsample4(x: &[f64]) -> Vec<f64> {
+pub(super) fn upsample4(x: &[f64]) -> Vec<f64> {
     let (n, mut plan) = (x.len().next_power_of_two(), RealFftPlanner::new());
     let (fwd, inv) = (plan.plan_fft_forward(n), plan.plan_fft_inverse(4 * n));
     let (mut a, mut spec, mut wide, mut y) = (x.to_vec(), fwd.make_output_vec(), inv.make_input_vec(), inv.make_output_vec());
@@ -235,13 +235,13 @@ pub fn render(x: &[f64], sr: u32, f0: impl Fn(f64) -> f64 + Sync, n_out: usize, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const SR: u32 = 48000;
+    pub const SR: u32 = 48000;
 
     /// A vibrato tone stack and its F0.
-    fn tone() -> (Vec<f64>, impl Fn(f64) -> f64 + Sync + Copy) {
+    pub fn tone() -> (Vec<f64>, impl Fn(f64) -> f64 + Sync + Copy) {
         let f0 = |t: f64| 180.0 + 12.0 * (TAU * 5.0 * t).sin();
         let mut p = 0.0;
         let x = (0..SR)
