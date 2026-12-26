@@ -29,7 +29,7 @@ fn best_match(x: &[f64], t: f64, w: f64, lo: f64, hi: f64) -> (f64, f64, f64) {
 }
 
 /// Pulse positions (samples) of each voiced stretch.
-fn pulses(x: &[f64], sr: f64, f0: &[f64]) -> Vec<Vec<f64>> {
+pub fn pulses(x: &[f64], sr: f64, f0: &[f64]) -> Vec<Vec<f64>> {
     let loudest = x.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
     let frame = FRAME * sr;
     let mut out = vec![];

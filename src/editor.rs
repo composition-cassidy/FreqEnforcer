@@ -55,6 +55,8 @@ pub struct Drag {
     grab: Grab,
     /// Main tool: true once the drag turned out to be sideways.
     sideways: Option<bool>,
+    /// Pitch drag: how far the mouse is, before snapping.
+    free: Option<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -427,6 +429,15 @@ impl App {
                 }
             }
         }
+        // a note sounds from the moment it is pressed, before the drag is one
+        if r.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && matches!(self.tool, Tool::Main | Tool::Pitch)
+            && let Some(p) = pointer
+            && let Some(Grab::Body(i)) = self.hit(s, p)
+        {
+            self.hold(i, s.t(p.x));
+        }
         if r.drag_started_by(PointerButton::Primary) {
             let from = ui.input(|i| i.pointer.press_origin()).or(pointer).unwrap_or_default();
             let grab = self.hit(s, from).unwrap_or(Grab::Marquee);
@@ -443,7 +454,7 @@ impl App {
             if grab == Grab::Marquee && !(mods.shift || mods.command) {
                 self.sel.clear();
             }
-            self.drag = Some(Drag { from, song: self.song.clone(), sel: self.sel.clone(), grab, sideways: None });
+            self.drag = Some(Drag { from, song: self.song.clone(), sel: self.sel.clone(), grab, sideways: None, free: None });
         }
         if let (Some(mut d), Some(p)) = (self.drag.take(), pointer) {
             self.dragged(s, &mut d, p, mods);
@@ -451,11 +462,20 @@ impl App {
                 self.drag = Some(d);
             }
         }
+        if self.held.is_some() {
+            let sideways = self.drag.as_ref().is_some_and(|d| d.sideways == Some(true));
+            if sideways || self.playing() || !ui.input(|i| i.pointer.primary_down()) {
+                self.release();
+            } else {
+                self.bend_held();
+            }
+        }
         let menu_at = r.secondary_clicked().then_some(pointer).flatten().and_then(|p| self.hit(s, p)).and_then(|g| g.note());
         if let Some(i) = menu_at.filter(|i| !self.sel.contains(i)) {
             self.sel = vec![i];
         }
         r.context_menu(|ui| self.menu(ui));
+        self.tool_wheel(ui.ctx(), &r);
     }
 
     fn menu(&mut self, ui: &mut Ui) {
@@ -592,6 +612,7 @@ impl App {
             }
             Tool::Main | Tool::Pitch => {
                 let want = start.pitch - dy / s.sy;
+                d.free = Some(want - start.pitch);
                 let by = if self.snap_pitch && !mods.alt { self.song.snap_pitch(want) - start.pitch } else { want - start.pitch };
                 for &i in &d.sel {
                     let n = &mut self.song.notes[i];
@@ -882,11 +903,13 @@ impl App {
             if let Some(d) = &self.drag
                 && selected
                 && d.grab != Grab::Marquee
-                && d.song.notes.len() == self.song.notes.len()
-                && (d.song.notes[i].out, d.song.notes[i].pitch) != (n.out, n.pitch)
+                && let Some(mut ghost) = d.song.notes.get(i).cloned()
             {
-                // where it came from
-                p.rect_stroke(s.body(&d.song.notes[i]), 3.0, Stroke::new(1.0, t.fg2), StrokeKind::Inside);
+                // where the mouse has it while the note itself snaps; sideways, where it came from
+                ghost.pitch += d.free.unwrap_or(0.0);
+                if (ghost.out, ghost.pitch) != (n.out, n.pitch) {
+                    p.rect_stroke(s.body(&ghost), 3.0, Stroke::new(1.0, t.fg2), StrokeKind::Inside);
+                }
             }
             if n.fade_in > 0.0 {
                 let x = s.x(n.out.0 + n.fade_in / 1000.0);

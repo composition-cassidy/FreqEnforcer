@@ -41,6 +41,7 @@ fn recording() -> PathBuf {
 fn window(path: PathBuf, size: (f32, f32)) -> Harness<'static, App> {
     let mut h = Harness::builder().with_size(vec2(size.0, size.1)).with_max_steps(30).with_step_dt(1.0 / 60.0).wgpu().build_eframe(move |cc| {
         let mut app = App::new(cc);
+        app.silent = true;
         app.open(path);
         app
     });
@@ -163,6 +164,89 @@ fn editing_by_hand() {
         h.step();
     }
     wait(&mut h);
+    assert_eq!(h.state().song, start);
+}
+
+/// A note sounds while a pitch drag holds it, and only then.
+#[test]
+fn a_held_note_sounds() {
+    let path = recording();
+    let mut h = window(path.clone(), (1360.0, 800.0));
+    std::fs::remove_file(path).unwrap();
+    let mut held = |key: Key, by| {
+        h.key_press(key);
+        h.run_steps(2);
+        let p = at(&h, 1);
+        h.event(Event::PointerMoved(p));
+        h.step();
+        button(&mut h, p, true, Modifiers::NONE);
+        let pressed = h.state().held;
+        for k in 1..=4 {
+            h.event(Event::PointerMoved(p + by * k as f32 / 4.0));
+            h.step();
+        }
+        let dragged = h.state().held;
+        button(&mut h, p + by, false, Modifiers::NONE);
+        assert_eq!(h.state().held, None);
+        wait(&mut h);
+        h.run_steps(30);
+        (pressed, dragged)
+    };
+    let (up, right) = (vec2(0.0, -50.0), vec2(50.0, 0.0));
+    assert_eq!(held(Key::V, up), (Some(1), Some(1)));
+    assert_eq!(held(Key::P, up), (Some(1), Some(1)));
+    assert_eq!(held(Key::V, right), (Some(1), None)); // moving in time is silent
+    assert_eq!(held(Key::A, up), (None, None));
+}
+
+/// Hold the right button, let go on a tool. A short right-click is still the menu.
+#[test]
+fn the_tool_wheel() {
+    let path = recording();
+    let mut h = window(path.clone(), (1360.0, 800.0));
+    std::fs::remove_file(path).unwrap();
+    let right = |h: &mut Harness<App>, pos: Pos2, pressed: bool| {
+        h.event(Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    };
+    let start = h.state().song.clone();
+    let mut pick = |from: Pos2, to: Pos2, shot: Option<&str>| {
+        h.event(Event::PointerMoved(from));
+        h.step();
+        right(&mut h, from, true);
+        assert!(h.state().wheel.is_some());
+        h.event(Event::PointerMoved(to));
+        for _ in 0..60 {
+            h.step(); // a second, longer than a click may last
+        }
+        if let (Some(dir), Some(name)) = (std::env::var_os("FREQ_SHOTS").map(PathBuf::from), shot) {
+            h.render().unwrap().save(dir.join(name)).unwrap();
+        }
+        right(&mut h, to, false);
+        assert!(h.state().wheel.is_none());
+        h.run_steps(30);
+        for label in ["Join with the next note", "Right-click a note to edit it."] {
+            assert!(h.query_by_label(label).is_none(), "the menu opened");
+        }
+        h.state().tool
+    };
+    let c = pos2(600.0, 420.0);
+    assert_eq!(pick(c, c + vec2(125.0, -20.0), Some("5-wheel-pitch.png")), Tool::Modulation);
+    assert_eq!(pick(c, c + vec2(-10.0, 50.0), Some("5b-wheel-group.png")), Tool::Formant);
+    assert_eq!(pick(c, c + vec2(20.0, 130.0), Some("5c-wheel-sound.png")), Tool::Fade);
+    assert_eq!(pick(c, c + vec2(12.0, 0.0), None), Tool::Fade); // back in the middle: nothing changes
+    // in a corner it moves in, and still opens without picking anything by itself
+    let corner = pos2(1080.0, 760.0);
+    assert_eq!(pick(corner, corner, Some("5d-wheel-corner.png")), Tool::Fade);
+
+    let p = at(&h, 1);
+    h.event(Event::PointerMoved(p));
+    h.step();
+    right(&mut h, p, true);
+    right(&mut h, p, false);
+    h.run_steps(5);
+    assert!(h.query_by_label("Join with the next note").is_some());
+    assert_eq!((h.state().tool, &h.state().sel[..]), (Tool::Fade, &[1][..]));
     assert_eq!(h.state().song, start);
 }
 
@@ -356,6 +440,17 @@ fn screenshots() {
     let (a, b) = (pitched[1], pitched[3]);
     let p = at(&h, a);
     let sy = h.state().view.sy as f32;
+    h.event(Event::PointerMoved(p));
+    h.step();
+    button(&mut h, p, true, Modifiers::NONE);
+    for by in [1.0, 2.4] {
+        h.event(Event::PointerMoved(p - vec2(0.0, by * sy)));
+        h.step();
+    }
+    shot(&mut h, "1a-dragging.png");
+    button(&mut h, p, false, Modifiers::NONE);
+    wait(&mut h);
+    h.run_steps(30);
     drag(&mut h, p, p - vec2(0.0, 3.0 * sy), Modifiers::NONE);
     shot(&mut h, "1b-selected.png");
     let p = h.get_by_label("File").rect().center();
@@ -366,6 +461,9 @@ fn screenshots() {
     h.key_press(Key::F1);
     h.run_steps(5);
     shot(&mut h, "1c-help.png");
+    h.get_by_label("All tools and shortcuts").click_accesskit();
+    h.run_steps(20);
+    shot(&mut h, "1e-shortcuts.png");
     h.key_press(Key::F1);
     h.run_steps(5);
     h.key_press(Key::B);

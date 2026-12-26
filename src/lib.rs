@@ -9,3 +9,4 @@ pub mod source;
 pub mod tape;
 pub mod tempo;
 pub mod theme;
+pub mod wheel;

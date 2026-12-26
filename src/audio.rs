@@ -1,6 +1,7 @@
 //! Playback and the backing track. The audio callback never waits: it reads the buffer through a try_lock and keeps the last one it saw.
-use crate::song::Bgm;
-use crate::source::{PEAK_BLOCK, decode};
+use crate::dsp::{psola, world::FRAME};
+use crate::song::{Bgm, Note, TimeMap};
+use crate::source::{PEAK_BLOCK, Source, decode, hz};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rayon::prelude::*;
@@ -74,7 +75,105 @@ pub fn mix(vocal: &[f32], sr: u32, backing: &Backing, bgm: &Bgm) -> Mix {
     Mix { x: Arc::new(x), sr: rate, peak }
 }
 
+/// One pulse of the held note.
+struct Pulse {
+    /// Place and period in samples of `Voice::x`.
+    at: f64,
+    period: f64,
+    /// When it is due, in seconds from the start.
+    time: f64,
+    /// How far the melody is from the note's centre there, in semitones.
+    bend: f64,
+}
+
+/// A note that sounds while the mouse holds it: it plays up to the grabbed moment and stays there, at any pitch.
+pub struct Voice {
+    x: Vec<f32>,
+    sr: f64,
+    pulses: Vec<Pulse>,
+    /// Longest period: how far ahead of its centre a bell starts.
+    lead: f64,
+    /// Read speed inside a bell, which moves the formants.
+    formant: f64,
+    gain: f32,
+    /// Seconds played, output samples until the next bell, and the bells that sound: (centre, half width, read position from the centre).
+    age: f64,
+    wait: f64,
+    bells: Vec<(f64, f64, f64)>,
+}
+
+impl Voice {
+    /// `grab` is the grabbed moment in played time, `bend` the melody around the note's centre.
+    /// None if nothing in the note is voiced.
+    pub fn new(src: &Source, map: &TimeMap, n: &Note, grab: f64, bend: impl Fn(f64) -> f64) -> Option<Voice> {
+        let sr = src.sr as f64;
+        let hold = map.src(grab).clamp(n.src.0, n.src.1);
+        let end = ((n.src.1.min(hold + 0.5) * sr) as usize).min(src.x.len());
+        let first = ((n.src.0 * sr) as usize).min(end);
+        let start = first as f64 / sr;
+        let x: Vec<f64> = src.x[first..end].iter().map(|&v| v as f64).collect();
+        let f0: Vec<f64> = (0..(x.len() as f64 / sr / FRAME) as usize)
+            .map(|i| start + i as f64 * FRAME)
+            .map(|t| if src.voiced_at(t) { hz(src.midi_at(t)) } else { 0.0 })
+            .collect();
+        let mut pulses = vec![];
+        for m in psola::pulses(&x, sr, &f0) {
+            for (i, &at) in m.iter().enumerate() {
+                let time = map.out(start + at / sr);
+                let j = i.min(m.len() - 2);
+                // the held sound is the note's centre; the melody glides there over the last 50 ms
+                pulses.push(Pulse { at, period: m[j + 1] - m[j], time, bend: bend(time) * ((grab - time) / 0.05).clamp(0.0, 1.0) });
+            }
+        }
+        let from = pulses.first()?.time;
+        pulses.truncate(pulses.partition_point(|p| p.time <= grab).max(1));
+        pulses.iter_mut().for_each(|p| p.time -= from);
+        Some(Voice {
+            x: x.iter().map(|&v| v as f32).collect(),
+            sr,
+            lead: pulses.iter().fold(0.0, |m, p| p.period.max(m)),
+            pulses,
+            formant: 2f64.powf(n.formant / 12.0),
+            gain: 10f32.powf(n.gain_db as f32 / 20.0),
+            age: 0.0,
+            wait: 0.0,
+            bells: Vec::with_capacity(64), // the audio callback must not allocate
+        })
+    }
+
+    /// The next sample at the output rate, with the note's centre at `pitch`.
+    fn next(&mut self, pitch: f64, rate: f64) -> f32 {
+        let step = self.formant * self.sr / rate;
+        if self.wait <= 0.0 {
+            let p = &self.pulses[self.pulses.partition_point(|p| p.time <= self.age).max(1) - 1];
+            let gap = rate / hz(pitch + p.bend);
+            // like the PSOLA engine: a bell never reaches past the next one's centre
+            let half = p.period.min(gap * step);
+            if self.bells.len() < self.bells.capacity() {
+                self.bells.push((p.at, half, -self.lead - self.wait * step));
+            }
+            self.wait += gap;
+        }
+        self.wait -= 1.0;
+        self.age += 1.0 / rate;
+        let mut y = 0.0;
+        for (at, half, u) in &mut self.bells {
+            if u.abs() < *half && *at + *u >= 0.0 {
+                let w = 0.5 + 0.5 * (std::f64::consts::PI * *u / *half).cos();
+                y += w as f32 * read(&self.x, 1, 0, *at + *u);
+            }
+            *u += step;
+        }
+        self.bells.retain(|b| b.2 < b.1);
+        y * self.gain
+    }
+}
+
 struct Shared {
+    /// A note to sound from now on, its pitch as f64 bits, and whether it is still held.
+    voice: Mutex<Option<Voice>>,
+    pitch: AtomicU64,
+    held: AtomicBool,
     /// Interleaved samples and the number of channels.
     buffer: Mutex<(Arc<Vec<f32>>, usize)>,
     /// Play range that repeats, in sample frames.
@@ -97,6 +196,9 @@ impl Player {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device found.")?;
         let config = device.default_output_config().map_err(|e| format!("The audio device cannot be opened: {e}"))?;
         let shared = Arc::new(Shared {
+            voice: Default::default(),
+            pitch: AtomicU64::new(0),
+            held: AtomicBool::new(false),
             buffer: Mutex::new((Default::default(), 1)),
             range: Default::default(),
             pos: AtomicU64::new(0),
@@ -118,6 +220,21 @@ impl Player {
 
     pub fn set_buffer(&self, b: Arc<Vec<f32>>, channels: usize) {
         *self.shared.buffer.lock().unwrap() = (b, channels);
+    }
+
+    /// Sounds a note until `release`; `bend_to` moves it meanwhile.
+    pub fn hold(&self, voice: Voice, pitch: f64) {
+        self.bend_to(pitch);
+        *self.shared.voice.lock().unwrap() = Some(voice);
+        self.shared.held.store(true, Relaxed);
+    }
+
+    pub fn bend_to(&self, pitch: f64) {
+        self.shared.pitch.store(pitch.to_bits(), Relaxed);
+    }
+
+    pub fn release(&self) {
+        self.shared.held.store(false, Relaxed);
     }
 
     pub fn set_range(&self, r: Option<(f64, f64)>) {
@@ -153,7 +270,8 @@ fn open<T: SizedSample + FromSample<f32>>(
     s: Arc<Shared>,
     step: f64,
 ) -> Result<cpal::Stream, cpal::Error> {
-    let channels = config.channels as usize;
+    let (channels, rate) = (config.channels as usize, config.sample_rate as f64);
+    let (mut voice, mut voice_gain): (Option<Voice>, f32) = (None, 0.0);
     let (mut buffer, mut width, mut range, mut gain) = (Arc::new(vec![]), 1, None, 0f32);
     let on_error = s.clone();
     let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -163,12 +281,23 @@ fn open<T: SizedSample + FromSample<f32>>(
         if let Ok(r) = s.range.try_lock() {
             range = *r;
         }
+        if let Ok(mut v) = s.voice.try_lock()
+            && v.is_some()
+        {
+            voice = v.take();
+        }
+        let (held, pitch) = (s.held.load(Relaxed), f64::from_bits(s.pitch.load(Relaxed)));
         let start = s.pos.load(Relaxed);
         let mut pos = f64::from_bits(start);
         for frame in out.chunks_mut(channels) {
             let on = s.playing.load(Relaxed);
             gain = (gain + if on { 0.005 } else { -0.005 }).clamp(0.0, 1.0); // a 4 ms ramp, so starting and stopping do not click
-            let at = |side: usize| read(&buffer, width, side, pos) * gain;
+            voice_gain = (voice_gain + if held { 0.005 } else { -0.005 }).clamp(0.0, 1.0);
+            if voice_gain == 0.0 {
+                voice = None;
+            }
+            let note = voice.as_mut().map_or(0.0, |v| v.next(pitch, rate)) * voice_gain;
+            let at = |side: usize| read(&buffer, width, side, pos) * gain + note;
             if width == 1 {
                 frame.fill(T::from_sample(at(0)));
             } else if frame.len() == 1 {
@@ -235,6 +364,25 @@ mod tests {
         assert!(p.playing() && p.pos() > 0.1 && p.pos() < 0.45, "{}", p.pos());
         sleep(Duration::from_millis(600));
         assert!(!p.playing() && !p.failed());
+    }
+
+    #[test]
+    fn a_held_note_sustains_and_follows_the_pitch() {
+        let src = crate::source::tests::sing(&[(57.0, 0.5, 0.3), (60.0, 0.5, 0.3)]);
+        let n = src.notes.iter().rfind(|n| n.pitched).unwrap();
+        let map = TimeMap::new(&src.notes, src.duration());
+        let mut v = Voice::new(&src, &map, n, n.out.0 + 0.2, |_| 0.0).unwrap();
+        // far longer than the note, and moved up a fourth halfway, at another rate than the recording
+        let y: Vec<f64> = (0..96000).map(|i| v.next(if i < 48000 { 60.0 } else { 65.0 }, 48000.0) as f64).collect();
+        let f0 = crate::dsp::world::track_f0(&y, 48000);
+        for (t, want) in [(0.1, 60.0), (0.8, 60.0), (1.2, 65.0), (1.8, 65.0)] {
+            let got = crate::source::midi(f0[(t / FRAME) as usize]);
+            assert!((got - want).abs() < 0.1, "{got} at {t} s");
+        }
+        let rms = |a: usize| (y[a..a + 9600].iter().map(|v| v * v).sum::<f64>() / 9600.0).sqrt();
+        let m = ((n.src.0 + 0.2) * src.sr as f64) as usize;
+        let sung = (src.x[m - 2000..m + 2000].iter().map(|v| (v * v) as f64).sum::<f64>() / 4000.0).sqrt();
+        assert!((rms(30000) / sung - 1.0).abs() < 0.2 && (rms(80000) / sung - 1.0).abs() < 0.3, "{sung} {} {}", rms(30000), rms(80000));
     }
 
     #[test]

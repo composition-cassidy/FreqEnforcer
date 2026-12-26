@@ -1,5 +1,5 @@
 //! The window: files, transport, undo, the background worker and the panels around the note editor.
-use crate::audio::{Backing, Player, mix};
+use crate::audio::{Backing, Player, Voice, mix};
 use crate::dsp::effects::{HARMONICS, Levels};
 use crate::dsp::world::FRAME;
 use crate::editor::{BgmDrag, Drag, View};
@@ -9,6 +9,7 @@ use crate::source::Source;
 use crate::tape::Clip;
 use crate::art::Glyph;
 use crate::theme::{Theme, Tokens, bold};
+use crate::wheel::Wheel;
 use eframe::egui::{self, Align, Color32, DragValue, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Ui, vec2};
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
@@ -69,7 +70,15 @@ const START: [(&str, &str); 3] = [
     ("Fix by hand", "Drag a note, or select it and click a key on the keyboard to force it there."),
 ];
 
-const SHORTCUTS: [(&str, &str); 20] = [
+/// The edits people look for first, and the tool each one needs.
+const EDITS: [(&str, Tool, &str); 4] = [
+    ("Trim", Tool::Main, "Drag the left or right edge of a note. It stops at the next note, or where the recording ends."),
+    ("Move", Tool::Main, "Drag the middle of a note sideways."),
+    ("Stretch", Tool::Time, "Drag the left or right edge of a note to make it longer or shorter."),
+    ("Cut", Tool::Cut, "Click a note to cut it in two. Double-click the seam to join it again."),
+];
+
+const SHORTCUTS: [(&str, &str); 21] = [
     ("Space", "Play or stop"),
     ("L", "Loop the selection"),
     ("O", "Hear the original"),
@@ -83,6 +92,7 @@ const SHORTCUTS: [(&str, &str); 20] = [
     ("Ctrl+wheel", "Zoom time"),
     ("Alt+wheel", "Zoom pitch"),
     ("Middle drag", "Move the view"),
+    ("Hold right-click", "Tool wheel"),
     ("Alt+drag", "Ignore the grid and the key"),
     ("Ctrl+A", "Select every note"),
     ("Esc", "Select nothing"),
@@ -188,6 +198,7 @@ pub struct App {
     pub tool: Tool,
     pub view: View,
     pub drag: Option<Drag>,
+    pub wheel: Option<Wheel>,
     pub snap_time: bool,
     pub snap_pitch: bool,
     pub map: TimeMap,
@@ -206,6 +217,10 @@ pub struct App {
     pub rendered: Option<Arc<Rendered>>,
     export: Option<PathBuf>,
     player: Option<Player>,
+    /// The note that sounds because the mouse holds it.
+    pub held: Option<usize>,
+    /// Never opens the audio device by editing; for tests.
+    pub silent: bool,
     pub cursor: f64,
     looping: bool,
     original: bool,
@@ -253,6 +268,7 @@ impl App {
             tool: Tool::Main,
             view: View::default(),
             drag: None,
+            wheel: None,
             snap_time: true,
             snap_pitch: true,
             map: TimeMap::new(&[], 1.0),
@@ -269,6 +285,8 @@ impl App {
             rendered: None,
             export: None,
             player: None,
+            held: None,
+            silent: false,
             cursor: 0.0,
             looping: false,
             original: false,
@@ -596,6 +614,36 @@ impl App {
             self.set_range();
             self.player.iter().for_each(|p| p.play(true));
         }
+    }
+
+    /// Sounds note `i` up to the grabbed time `t` and holds it there, until `release`.
+    pub fn hold(&mut self, i: usize, t: f64) {
+        let Some(src) = self.src.clone() else { return };
+        let n = &self.song.notes[i];
+        if !n.pitched || n.mute || self.playing() {
+            return;
+        }
+        let pitch = n.pitch;
+        let bend = |t: f64| self.curve.get((t / FRAME) as usize).map_or(0.0, |c| c.edited as f64 - pitch);
+        let Some(voice) = Voice::new(&src, &self.map, n, t, bend) else { return };
+        self.held = Some(i);
+        if !self.silent
+            && let Some(p) = self.player()
+        {
+            p.hold(voice, pitch);
+        }
+    }
+
+    /// Moves the held note to where the drag has it.
+    pub fn bend_held(&self) {
+        if let (Some(n), Some(p)) = (self.held.and_then(|i| self.song.notes.get(i)), &self.player) {
+            p.bend_to(n.pitch);
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.held = None;
+        self.player.iter().for_each(|p| p.release());
     }
 
     fn set_range(&self) {
@@ -1155,7 +1203,7 @@ impl App {
                 }
             });
             let r = ui.button("Help");
-            let r = self.hinted(r, "How it works and every shortcut (F1).");
+            let r = self.hinted(r, "How to trim, move, stretch and cut, and every shortcut (F1).");
             if r.clicked() {
                 self.help = !self.help;
             }
@@ -1600,25 +1648,41 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("help")).frame(frame).show(ctx, |ui| {
             ui.set_width(760.0);
             let prose = |text: &str| RichText::new(text).size(14.0);
-            ui.label(RichText::new("How it works").font(bold(18.0)).color(t.fg1));
-            for (i, step) in START.iter().enumerate() {
-                ui.label(prose(&format!("{}. {}: {}", i + 1, step.0, step.1)));
-            }
-            ui.label(prose("Every ivory bar is a sung note; the line through it is its pitch. Orange means off the key. Grey boxes are breaths and consonants."));
-            ui.label(prose("The text at the bottom of the window explains whatever the pointer is on. Right-click a value to reset it."));
-            ui.add_space(8.0);
-            let height = (ctx.content_rect().height() - 300.0).max(120.0);
+            let title = |text: &str| RichText::new(text).font(bold(18.0)).color(t.fg1);
+            let height = (ctx.content_rect().height() - 120.0).max(120.0);
             egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                egui::Grid::new("shortcuts").num_columns(6).spacing([16.0, 2.0]).min_row_height(20.0).show(ui, |ui| {
-                    ui.spacing_mut().interact_size.y = 18.0;
-                    let all: Vec<(&str, &str)> = TOOLS.iter().map(|t| (t.3.name(), t.2)).chain(SHORTCUTS).collect();
-                    for row in all.chunks(3) {
-                        for (key, what) in row {
-                            ui.label(RichText::new(*key).font(bold(12.0)).color(t.fg1));
-                            ui.label(*what);
-                        }
+                ui.label(title("Editing notes"));
+                ui.label(prose("What a drag does depends on the tool you pick on the left. Click the tool or press its key first."));
+                ui.add_space(4.0);
+                egui::Grid::new("edits").num_columns(3).spacing([20.0, 6.0]).show(ui, |ui| {
+                    for (what, tool, how) in EDITS {
+                        let (_, _, name, key, _) = TOOLS.into_iter().find(|t| t.1 == tool).unwrap();
+                        ui.label(RichText::new(what).font(bold(14.0)).color(t.fg1));
+                        ui.label(RichText::new(format!("{name} tool ({})", key.name())).font(bold(14.0)).color(t.accent));
+                        ui.label(prose(how));
                         ui.end_row();
                     }
+                });
+                ui.add_space(12.0);
+                ui.label(title("Tuning a vocal"));
+                for (i, step) in START.iter().enumerate() {
+                    ui.label(prose(&format!("{}. {}: {}", i + 1, step.0, step.1)));
+                }
+                ui.label(prose("Every ivory bar is a sung note; the line through it is its pitch. Orange means off the key. Grey boxes are breaths and consonants."));
+                ui.label(prose("The text at the bottom of the window explains whatever the pointer is on. Right-click a value to reset it."));
+                ui.add_space(8.0);
+                ui.collapsing("All tools and shortcuts", |ui| {
+                    egui::Grid::new("shortcuts").num_columns(6).spacing([16.0, 2.0]).min_row_height(20.0).show(ui, |ui| {
+                        ui.spacing_mut().interact_size.y = 18.0;
+                        let all: Vec<(&str, &str)> = TOOLS.iter().map(|t| (t.3.name(), t.2)).chain(SHORTCUTS).collect();
+                        for row in all.chunks(3) {
+                            for (key, what) in row {
+                                ui.label(RichText::new(*key).font(bold(12.0)).color(t.fg1));
+                                ui.label(*what);
+                            }
+                            ui.end_row();
+                        }
+                    });
                 });
             });
             ui.add_space(8.0);

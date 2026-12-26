@@ -9,6 +9,7 @@ The Electron version, with multisample and SFZ export, is [v2.5](https://github.
 
 Pick the key (or press Find key), press **Enforce pitch**, then fix single notes by hand: drag them, use the controls
 under them, or click a key on the keyboard to force them onto it. Blue notes are on the key, orange ones are off it.
+A note sounds while you hold it, so you hear each pitch as you drag; the outline shows where the mouse is before snapping.
 The bar at the bottom explains whatever the pointer is on.
 
 | Key | |
@@ -22,6 +23,7 @@ The bar at the bottom explains whatever the pointer is on.
 | Ctrl+X, C, V | cut, copy, paste at the playhead |
 | Z | zoom to the selection |
 | Alt while dragging | ignore the grid or the key |
+| Hold right-click on the notes | tool wheel: let go on a tool to take it (a short right-click opens the menu) |
 | Ctrl+wheel, Alt+wheel, middle drag | zoom time, zoom pitch, pan |
 | Ctrl+O, S, E, Z, Y, A | open, save, export, undo, redo, select all |
 
