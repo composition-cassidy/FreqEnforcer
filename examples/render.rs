@@ -1,5 +1,5 @@
 //! Renders a file with one setting for all notes, to compare engines:
-//! `cargo run --release --example render -- in.wav out.wav lockstep|turnstile|world|psola lockstep|turnstile|mono|speech|rubberband <semitones> <stretch> [formant]`
+//! `cargo run --release --example render -- in.wav out.wav lockstep|turnstile|world|psola|ratchet lockstep|turnstile|mono|speech|rubberband <semitones> <stretch> [formant]`
 use freqenforcer::render::Renderer;
 use freqenforcer::song::{PitchEngine, Song, StretchEngine, note_name};
 use freqenforcer::source::Source;
@@ -20,6 +20,7 @@ fn main() {
         "turnstile" => PitchEngine::Turnstile,
         "world" => PitchEngine::World,
         "psola" => PitchEngine::Psola,
+        "ratchet" => PitchEngine::Ratchet,
         _ => PitchEngine::Lockstep,
     };
     song.stretch_engine = match a[3].as_str() {

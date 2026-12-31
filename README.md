@@ -37,8 +37,10 @@ touches your recording.
 track to redo that), and with Snap time on its beat lands on the grid as you drag it. Drag its edges to trim it and set
 its level there. Export writes the vocal over it; mute it (right-click) to export the vocal alone.
 
-Engines: Lockstep (default), Turnstile, WORLD and PSOLA for pitch; Lockstep (default), Turnstile, Mono+, Speech+ and
-Rubber Band for time. Turnstile plays back whole pitch cycles one at a time instead of rebuilding the sound from partials.
+Engines: Lockstep (default), Turnstile, WORLD, PSOLA and Ratchet for pitch; Lockstep (default), Turnstile, Mono+,
+Speech+ and Rubber Band for time. Turnstile plays back whole pitch cycles one at a time instead of rebuilding the sound
+from partials. Ratchet plays the recording like a tape and skips or repeats whole cycles, so formants move with the pitch:
+the hard-tune sound. Its Hardness sets how fast notes are pulled to pitch.
 
 ## Building
 

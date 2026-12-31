@@ -1275,13 +1275,18 @@ impl App {
                     use PitchEngine as P;
                     use StretchEngine as S;
                     let stretch = [(S::Lockstep, "Lockstep"), (S::Turnstile, "Turnstile"), (S::MonoPlus, "Mono+"), (S::SpeechPlus, "Speech+"), (S::Rubberband, "Rubber Band")];
-                    let pitch = [(P::Lockstep, "Lockstep"), (P::Turnstile, "Turnstile"), (P::World, "WORLD"), (P::Psola, "PSOLA (Praat)")];
+                    let pitch = [(P::Lockstep, "Lockstep"), (P::Turnstile, "Turnstile"), (P::World, "WORLD"), (P::Psola, "PSOLA (Praat)"), (P::Ratchet, "Ratchet")];
                     let mut v = self.song.stretch_engine;
                     self.choice(ui, "Stretch", 92.0, &mut v, &stretch, "The engine that changes timing. Lockstep is the default; try another if a stretch sounds wrong.");
                     self.song.stretch_engine = v;
                     let mut v = self.song.pitch_engine;
-                    self.choice(ui, "Pitch", 104.0, &mut v, &pitch, "The engine that changes pitch and formants. Lockstep is the default; try another if a note sounds wrong.");
+                    self.choice(ui, "Pitch", 104.0, &mut v, &pitch, "The engine that changes pitch and formants. Lockstep is the default; try another if a note sounds wrong. Ratchet lets formants move with the pitch, for hard tuning.");
                     self.song.pitch_engine = v;
+                    if v == P::Ratchet {
+                        let r = ui.add(DragValue::new(&mut self.song.hardness).update_while_editing(false).range(0.0..=100.0).speed(0.5).fixed_decimals(0));
+                        let l = ui.label("Hardness");
+                        self.hinted(r.labelled_by(l.id), "How fast Ratchet pulls to a note's pitch. 100 is at once, 0 takes about a tenth of a second.");
+                    }
                 });
             });
         });

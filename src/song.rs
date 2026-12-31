@@ -5,6 +5,7 @@ use crate::dsp::{interp, lerp, smooth};
 use crate::source::Source;
 use crate::tape::Piece;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 
 /// Shortest note in seconds.
@@ -160,6 +161,7 @@ pub enum PitchEngine {
     Turnstile,
     World,
     Psola,
+    Ratchet,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -225,11 +227,18 @@ pub struct Song {
     pub scale: usize,
     pub pitch_engine: PitchEngine,
     pub stretch_engine: StretchEngine,
+    /// How fast Ratchet pulls to the edited pitch: 100 at once, 0 over about 100 ms.
+    #[serde(default = "hardest")]
+    pub hardness: f64,
     /// The vocal track after cutting and pasting; empty is the recording as it is.
     #[serde(default)]
     pub tape: Vec<Piece>,
     #[serde(default)]
     pub bgm: Option<Bgm>,
+}
+
+fn hardest() -> f64 {
+    100.0
 }
 
 impl Song {
@@ -244,6 +253,7 @@ impl Song {
             scale: 0,
             pitch_engine: PitchEngine::Lockstep,
             stretch_engine: StretchEngine::Lockstep,
+            hardness: hardest(),
             tape: vec![],
             bgm: None,
         }
@@ -269,6 +279,7 @@ impl Song {
             && self.beats_per_bar > 0
             && self.grid > 0.0
             && self.scale < SCALES.len()
+            && (0.0..=100.0).contains(&self.hardness)
             && self.root < 12
     }
 
@@ -530,7 +541,8 @@ impl TimeMap {
 
 /// The edited pitch over time.
 pub struct Contour<'a> {
-    src: &'a Source,
+    /// Sung pitch per frame.
+    sung: Cow<'a, [f64]>,
     notes: &'a [Note],
     /// Slow pitch movement of each note around its centre, per frame from the note's start.
     slow: Vec<Vec<f64>>,
@@ -538,25 +550,39 @@ pub struct Contour<'a> {
 
 impl<'a> Contour<'a> {
     pub fn new(src: &'a Source, notes: &'a [Note]) -> Contour<'a> {
+        Contour::over(Cow::Borrowed(&src.midi), notes)
+    }
+
+    /// The edit measured against another reading of the sung pitch.
+    pub fn over(sung: Cow<'a, [f64]>, notes: &'a [Note]) -> Contour<'a> {
         let slow = notes
             .iter()
             .map(|n| {
                 if !n.pitched {
                     return vec![0.0];
                 }
-                let last = src.midi.len() - 1;
+                let last = sung.len() - 1;
                 let (a, b) = (((n.src.0 / FRAME) as usize).min(last), ((n.src.1 / FRAME).ceil() as usize).min(last));
                 // two 180 ms averages, one vibrato cycle each, leave only what is slower than vibrato
-                let v: Vec<f64> = src.midi[a..=b].iter().map(|m| m - n.orig).collect();
+                let v: Vec<f64> = sung[a..=b].iter().map(|m| m - n.orig).collect();
                 smooth(&smooth(&v, 37), 37)
             })
             .collect();
-        Contour { src, notes, slow }
+        Contour { sung, notes, slow }
+    }
+
+    fn sung(&self, s: f64) -> f64 {
+        lerp(&self.sung, s / FRAME)
+    }
+
+    /// Semitones from the sung pitch to the edited one.
+    pub fn shift(&self, t: f64, s: f64) -> f64 {
+        self.midi(t, s) - self.sung(s)
     }
 
     /// Pitch note `i` asks for at played time `t`, where the recording is at `s`.
     fn target(&self, i: usize, t: f64, s: f64) -> f64 {
-        let (n, sung) = (&self.notes[i], self.src.midi_at(s));
+        let (n, sung) = (&self.notes[i], self.sung(s));
         if !n.pitched {
             return sung + n.pitch - n.orig;
         }
@@ -575,7 +601,7 @@ impl<'a> Contour<'a> {
     /// Edited pitch (MIDI) at played time `t`, where the recording is at `s`.
     pub fn midi(&self, t: f64, s: f64) -> f64 {
         if self.notes.is_empty() {
-            return self.src.midi_at(s);
+            return self.sung(s);
         }
         let i = self.notes.partition_point(|n| n.out.0 <= t).saturating_sub(1);
         let blend = |a: usize| {

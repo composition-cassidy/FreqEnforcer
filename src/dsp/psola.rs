@@ -3,7 +3,7 @@
 use super::world::FRAME;
 use std::f64::consts::PI;
 
-fn at(x: &[f64], i: i64) -> f64 {
+pub(super) fn at(x: &[f64], i: i64) -> f64 {
     usize::try_from(i).ok().and_then(|i| x.get(i)).copied().unwrap_or(0.0)
 }
 

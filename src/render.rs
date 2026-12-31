@@ -2,10 +2,11 @@
 //! until something in it changes, so an edit costs one phrase and an untouched phrase is a plain copy.
 use crate::dsp::effects::{self, LimiterSpan};
 use crate::dsp::world::FRAME;
-use crate::dsp::{interp, lerp, lockstep, psola, rubberband, smooth, splice, turnstile, world};
+use crate::dsp::{interp, lerp, lockstep, psola, ratchet, rubberband, smooth, splice, turnstile, world};
 use crate::song::{Contour, Note, PitchEngine, Song, StretchEngine, TimeMap};
 use crate::source::{Source, hz};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -61,7 +62,10 @@ impl Renderer {
     pub fn render(&mut self, src: &Source, song: &Song) -> Rendered {
         let (sr, p) = (src.sr as f64, pad(src.sr));
         let map = TimeMap::new(&song.notes, src.duration());
-        let contour = Contour::new(src, &song.notes);
+        // Ratchet hears the pitch averaged over 25 ms, so quicker wobble survives even a flat note
+        let hears = song.pitch_engine == PitchEngine::Ratchet;
+        let sung = if hears { Cow::Owned(smooth(&src.midi, 5)) } else { Cow::Borrowed(&src.midi[..]) };
+        let contour = Contour::over(sung, &song.notes);
         let jobs: Vec<(isize, usize, String, Local)> = src
             .phrases
             .iter()
@@ -74,7 +78,7 @@ impl Renderer {
                     .iter()
                     .map(|n| Note { out: (n.out.0 - local.t0, n.out.1 - local.t0), ..n.clone() })
                     .collect();
-                let key = serde_json::to_string(&(local.s0, &local.map, song.pitch_engine, song.stretch_engine, &mine)).unwrap();
+                let key = serde_json::to_string(&(local.s0, &local.map, song.pitch_engine, song.stretch_engine, song.hardness, &mine)).unwrap();
                 ((local.t0 * sr).round() as isize, local.len, key, local)
             })
             .collect();
@@ -171,14 +175,16 @@ impl Local {
                 (a, b) => a.or(b),
             }
         };
-        let edit = |t: f64| {
-            let s = src_at(t * sr) / sr + self.s0;
-            let ratio = 2f64.powf((contour.midi(played(t), s) - src.midi_at(s)) / 12.0);
-            (s, ratio, nearest(t).map_or(0.0, |n| n.formant))
-        };
-        let f0_in = |s: f64| hz(src.midi_at(s + self.s0));
         let frames = |n: usize| (n as f64 / sr / FRAME).ceil() as usize + 1;
         let per_frame = |g: &(dyn Fn(f64) -> f64 + Sync)| (0..frames(self.len)).map(|i| g(i as f64 * FRAME)).collect::<Vec<f64>>();
+        let recorded = |t: f64| src_at(t * sr) / sr + self.s0;
+        let semitones = |t: f64| contour.shift(played(t), recorded(t));
+        let pulled = (song.pitch_engine == PitchEngine::Ratchet).then(|| ratchet::glide(&per_frame(&semitones), song.hardness));
+        let edit = |t: f64| {
+            let semitones = pulled.as_ref().map_or_else(|| semitones(t), |p| lerp(p, t / FRAME));
+            (recorded(t), 2f64.powf(semitones / 12.0), nearest(t).map_or(0.0, |n| n.formant))
+        };
+        let f0_in = |s: f64| hz(src.midi_at(s + self.s0));
         let shifted = per_frame(&|t| (edit(t).1 - 1.0).abs()).iter().any(|v| *v > 1e-5);
         let formed = per_frame(&|t| edit(t).2.abs()).iter().any(|v| *v > 1e-3);
         let pitched = shifted || formed;
@@ -217,6 +223,11 @@ impl Local {
                 PitchEngine::Lockstep | PitchEngine::Turnstile => cycles(song.pitch_engine == PitchEngine::Turnstile, &f0_in, &x, x.len(), &|t| (t, lerp(&ratio, t / FRAME), lerp(&formant, t / FRAME))),
                 PitchEngine::World => world::shift(&x, src.sr, &tracked(), &ratio, &formant),
                 PitchEngine::Psola => psola::shift(&x, src.sr, &tracked(), &ratio, &formant),
+                PitchEngine::Ratchet => {
+                    // its formants move with the pitch; a note's own formant setting goes on top
+                    let x = if formed { cycles(true, &f0_in, &x, x.len(), &|t| (t, 1.0, lerp(&formant, t / FRAME))) } else { x };
+                    ratchet::shift(&x, src.sr, f0_in, &ratio)
+                }
             };
             match song.stretch_engine {
                 _ if !stretched => y,
@@ -335,13 +346,18 @@ mod tests {
             song.notes[i].pitch += 3.0;
             assert!(r.render(&s, &song).audio == Renderer::default().render(&s, &song).audio, "note {i}");
         }
+        song.pitch_engine = PitchEngine::Ratchet;
+        song.notes[2].pitch += 2.0; // a step inside a phrase, for the pull to work on
+        let hard = r.render(&s, &song).audio;
+        song.hardness = 0.0;
+        assert!(r.render(&s, &song).audio != hard);
     }
 
     #[test]
     fn every_engine_hits_pitch_and_time() {
         let (s, base) = setup();
         let stretches = [StretchEngine::Lockstep, StretchEngine::Turnstile, StretchEngine::MonoPlus, StretchEngine::SpeechPlus, StretchEngine::Rubberband];
-        for pitch in [PitchEngine::Lockstep, PitchEngine::Turnstile, PitchEngine::World, PitchEngine::Psola] {
+        for pitch in [PitchEngine::Lockstep, PitchEngine::Turnstile, PitchEngine::World, PitchEngine::Psola, PitchEngine::Ratchet] {
             for stretch in stretches {
                 let mut song = Song { pitch_engine: pitch, stretch_engine: stretch, ..base.clone() };
                 for i in 0..4 {

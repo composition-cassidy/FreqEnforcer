@@ -2,6 +2,7 @@
 pub mod effects;
 pub mod lockstep;
 pub mod psola;
+pub mod ratchet;
 pub mod rubberband;
 pub mod splice;
 pub mod stft;
